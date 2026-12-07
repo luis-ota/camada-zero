@@ -525,6 +525,82 @@ static void prop_ui_non_overlap(void) {
     }
 }
 
+/* -------------------------------------------------------------------------
+ * Property 10: Villages & World Structures (Determinism, Loot Chests, Safety)
+ * ------------------------------------------------------------------------- */
+static void wait_chunk_ready(World *w, int32_t cx, int32_t cz) {
+    float wx = (float)(cx * CHUNK_W + 8);
+    float wz = (float)(cz * CHUNK_D + 8);
+    for (int tries = 0; tries < 200; tries++) {
+        world_update_streaming(w, wx, wz, 2);
+        Chunk *c = world_get_chunk(w, cx, cz);
+        if (c && c->generated) return;
+        struct timespec ts = {0, 1000000};
+        nanosleep(&ts, NULL);
+    }
+}
+
+static void prop_villages_and_structures(void) {
+    for (int trial = 0; trial < 10; trial++) {
+        uint32_t seed = rng_u32();
+        World *w = world_create(seed, NULL);
+
+        /* Stream 3x3 chunks around guaranteed spawn-region village at (40, 40) -> chunk (2,2) */
+        for (int cx = 1; cx <= 3; cx++) {
+            for (int cz = 1; cz <= 3; cz++) {
+                wait_chunk_ready(w, cx, cz);
+            }
+        }
+
+        int torches = 0, chests = 0, glass_or_craft = 0;
+        for (int cx = 1; cx <= 3; cx++) {
+            for (int cz = 1; cz <= 3; cz++) {
+                Chunk *c = world_get_chunk(w, cx, cz);
+                PROP_ASSERT(c != NULL && c->generated, "Village chunk generated");
+                for (int i = 0; i < CHUNK_VOLUME; i++) {
+                    uint8_t b = c->blocks[i];
+                    if (b == BLOCK_TORCH) torches++;
+                    else if (b == BLOCK_CHEST) chests++;
+                    else if (b == BLOCK_GLASS || b == BLOCK_CRAFTING_TABLE || b == BLOCK_FURNACE || b == BLOCK_WHEAT) {
+                        glass_or_craft++;
+                    }
+                }
+            }
+        }
+
+        PROP_ASSERT(torches > 0, "Spawn-region village contains torches");
+        PROP_ASSERT(chests > 0, "Spawn-region village contains at least 1 loot chest");
+        PROP_ASSERT(glass_or_craft > 0, "Spawn-region village contains windows/crafting/furnace/wheat");
+
+        /* Verify at least one active BE_CHEST has populated loot */
+        int populated_chests = 0;
+        for (int i = 0; i < MAX_BLOCK_ENTITIES; i++) {
+            const BlockEntity *be = &w->block_entities[i];
+            if (be->active && be->type == BE_CHEST) {
+                int items = 0;
+                for (int s = 0; s < CHEST_SLOTS; s++) {
+                    if (be->data.chest.slots[s].id != ITEM_NONE && be->data.chest.slots[s].count > 0) {
+                        items++;
+                    }
+                }
+                if (items > 0) populated_chests++;
+            }
+        }
+        PROP_ASSERT(populated_chests > 0, "Village loot chest populated with items");
+
+        /* Verify determinism: same seed produces identical chunk (2,2) */
+        World *w2 = world_create(seed, NULL);
+        wait_chunk_ready(w2, 2, 2);
+        Chunk *c1 = world_get_chunk(w, 2, 2);
+        Chunk *c2 = world_get_chunk(w2, 2, 2);
+        PROP_ASSERT(c1 && c2 && memcmp(c1->blocks, c2->blocks, CHUNK_VOLUME) == 0,
+                    "Village chunk generation is bit-for-bit deterministic");
+        world_destroy(w2);
+
+        world_destroy(w);
+    }
+}
+
 int main(void) {
     double t0 = platform_get_time_sec();
     blocks_init();
@@ -556,7 +632,10 @@ int main(void) {
     prop_ui_non_overlap();
     printf("PASS prop_ui_non_overlap\n");
 
+    prop_villages_and_structures();
+    printf("PASS prop_villages_and_structures (10 seeds)\n");
+
     double elapsed = platform_get_time_sec() - t0;
-    printf("ALL 9 PROPERTY SUITES PASSED (%d assertions) in %.3fs\n", g_checks, elapsed);
+    printf("ALL 10 PROPERTY SUITES PASSED (%d assertions) in %.3fs\n", g_checks, elapsed);
     return 0;
 }

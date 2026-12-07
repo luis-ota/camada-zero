@@ -189,6 +189,9 @@ static void place_ore_vein(Chunk *c, uint32_t seed, int x, int y, int z, BlockId
     }
 }
 
+static void place_region_structures(World *w, Chunk *c, int32_t bwx, int32_t bwz,
+                                    const int surf_y[CHUNK_W][CHUNK_D], uint8_t *max_y);
+
 void worldgen_generate_chunk(World *w, Chunk *c) {
     if (!w || !c) return;
     uint32_t seed = w->seed;
@@ -487,6 +490,9 @@ void worldgen_generate_chunk(World *w, Chunk *c) {
         }
     }
 
+    /* 5b. Deterministic Macro-Grid Villages & Wilderness Structures */
+    place_region_structures(w, c, base_wx, base_wz, surf_y, &max_y);
+
     /* 6. Fast section_empty / section_dirty flags using max_y */
     int max_sec = max_y / SECTION_H;
     for (int s = 0; s < CHUNK_SECTIONS; s++) {
@@ -501,6 +507,299 @@ void worldgen_generate_chunk(World *w, Chunk *c) {
     c->max_y = max_y;
     c->generated = true;
     c->light_dirty = true;
+}
+
+static inline void set_wblk(Chunk *c, int32_t bwx, int32_t bwz,
+                            int32_t wx, int y, int32_t wz, BlockId id, uint8_t *max_y) {
+    int lx = wx - bwx;
+    int lz = wz - bwz;
+    if ((uint32_t)lx < CHUNK_W && (uint32_t)lz < CHUNK_D && y >= 1 && y < CHUNK_H - 1) {
+        c->blocks[chunk_idx(lx, y, lz)] = (uint8_t)id;
+        if (id != BLOCK_AIR && (uint8_t)y > *max_y) *max_y = (uint8_t)y;
+    }
+}
+
+static void level_foundation(Chunk *c, int32_t bwx, int32_t bwz,
+                             int32_t x0, int32_t z0, int32_t x1, int32_t z1,
+                             int fy, BlockId base_blk, int clear_h, uint8_t *max_y) {
+    int32_t cx0 = (x0 > bwx) ? x0 : bwx;
+    int32_t cx1 = (x1 < bwx + 15) ? x1 : bwx + 15;
+    int32_t cz0 = (z0 > bwz) ? z0 : bwz;
+    int32_t cz1 = (z1 < bwz + 15) ? z1 : bwz + 15;
+    if (cx0 > cx1 || cz0 > cz1) return;
+
+    for (int32_t wz = cz0; wz <= cz1; wz++) {
+        int lz = wz - bwz;
+        for (int32_t wx = cx0; wx <= cx1; wx++) {
+            int lx = wx - bwx;
+            c->blocks[chunk_idx(lx, fy, lz)] = (uint8_t)base_blk;
+            if ((uint8_t)fy > *max_y) *max_y = (uint8_t)fy;
+            for (int y = fy - 1; y >= 2 && y >= fy - 10; y--) {
+                BlockId cur = (BlockId)c->blocks[chunk_idx(lx, y, lz)];
+                if (cur != BLOCK_AIR && cur != BLOCK_WATER && cur != BLOCK_TALL_GRASS && cur != BLOCK_SNOW_LAYER) break;
+                c->blocks[chunk_idx(lx, y, lz)] = (uint8_t)base_blk;
+            }
+            for (int y = fy + 1; y <= fy + clear_h && y < CHUNK_H - 1; y++) {
+                c->blocks[chunk_idx(lx, y, lz)] = BLOCK_AIR;
+            }
+        }
+    }
+}
+
+static void build_village(Chunk *c, int32_t bwx, int32_t bwz,
+                          const int surf_y[CHUNK_W][CHUNK_D],
+                          int32_t vx, int vy, int32_t vz, BiomeId vb, uint8_t *max_y) {
+    if (vx + 16 < bwx || vx - 16 > bwx + 15 || vz + 16 < bwz || vz - 16 > bwz + 15) return;
+
+    BlockId wall   = (vb == BIOME_DESERT) ? BLOCK_SANDSTONE : (vb == BIOME_TAIGA ? BLOCK_SPRUCE_PLANKS : BLOCK_OAK_PLANKS);
+    BlockId log    = (vb == BIOME_DESERT) ? BLOCK_SANDSTONE : (vb == BIOME_TAIGA ? BLOCK_SPRUCE_LOG    : BLOCK_OAK_LOG);
+    BlockId slab   = (vb == BIOME_DESERT) ? BLOCK_STONE_SLAB : BLOCK_WOOD_SLAB;
+    BlockId cobble = (vb == BIOME_DESERT) ? BLOCK_SANDSTONE : BLOCK_COBBLESTONE;
+    BlockId path   = (vb == BIOME_DESERT) ? BLOCK_SANDSTONE : BLOCK_GRAVEL;
+
+    /* 1. Roads (follow terrain height) & Lamp Posts */
+    for (int32_t wz = bwz; wz < bwz + CHUNK_D; wz++) {
+        int lz = wz - bwz;
+        for (int32_t wx = bwx; wx < bwx + CHUNK_W; wx++) {
+            int lx = wx - bwx;
+            bool on_ew = (wz >= vz - 1 && wz <= vz + 1 && wx >= vx - 14 && wx <= vx + 14);
+            bool on_ns = (wx >= vx - 1 && wx <= vx + 1 && wz >= vz - 14 && wz <= vz + 14);
+            if (on_ew || on_ns) {
+                int ry = surf_y[lx][lz];
+                if (ry < vy - 4) ry = vy;
+                c->blocks[chunk_idx(lx, ry, lz)] = (uint8_t)path;
+                if (ry + 1 < CHUNK_H) c->blocks[chunk_idx(lx, ry + 1, lz)] = BLOCK_AIR;
+            }
+        }
+    }
+    static const int32_t lamps[4][2] = {{-4, -4}, {4, -4}, {-4, 4}, {4, 4}};
+    for (int i = 0; i < 4; i++) {
+        int32_t lx = vx + lamps[i][0], lz = vz + lamps[i][1];
+        if (lx >= bwx && lx <= bwx + 15 && lz >= bwz && lz <= bwz + 15) {
+            int ly = surf_y[lx - bwx][lz - bwz];
+            if (ly < vy - 4) ly = vy;
+            set_wblk(c, bwx, bwz, lx, ly + 1, lz, log, max_y);
+            set_wblk(c, bwx, bwz, lx, ly + 2, lz, log, max_y);
+            set_wblk(c, bwx, bwz, lx, ly + 3, lz, log, max_y);
+            set_wblk(c, bwx, bwz, lx, ly + 4, lz, BLOCK_TORCH, max_y);
+        }
+    }
+
+    /* 2. Central Well [vx-2..vx+2] x [vz-2..vz+2] */
+    level_foundation(c, bwx, bwz, vx - 2, vz - 2, vx + 2, vz + 2, vy, cobble, 5, max_y);
+    for (int dx = -2; dx <= 2; dx++) {
+        for (int dz = -2; dz <= 2; dz++) {
+            bool rim = (dx == -2 || dx == 2 || dz == -2 || dz == 2);
+            set_wblk(c, bwx, bwz, vx + dx, vy, vz + dz, rim ? cobble : BLOCK_WATER, max_y);
+            set_wblk(c, bwx, bwz, vx + dx, vy + 4, vz + dz, slab, max_y);
+        }
+    }
+    for (int dx = -2; dx <= 2; dx += 4) {
+        for (int dz = -2; dz <= 2; dz += 4) {
+            for (int dy = 1; dy <= 3; dy++) set_wblk(c, bwx, bwz, vx + dx, vy + dy, vz + dz, log, max_y);
+            set_wblk(c, bwx, bwz, vx + dx, vy + 3, vz + dz + (dz < 0 ? -1 : 1), BLOCK_TORCH, max_y);
+        }
+    }
+
+    /* 3. Two Cottages */
+    static const int32_t cottages[2][4] = {
+        { 5, -10,  5, -7}, /* x0, z0, door_dx, door_dz */
+        {-11,  5, -8,  5}
+    };
+    for (int ci = 0; ci < 2; ci++) {
+        int32_t hx = vx + cottages[ci][0], hz = vz + cottages[ci][1];
+        level_foundation(c, bwx, bwz, hx, hz, hx + 6, hz + 6, vy, cobble, 6, max_y);
+        for (int dx = 0; dx <= 6; dx++) {
+            for (int dz = 0; dz <= 6; dz++) {
+                bool edge = (dx == 0 || dx == 6 || dz == 0 || dz == 6);
+                bool corner = (dx == 0 || dx == 6) && (dz == 0 || dz == 6);
+                set_wblk(c, bwx, bwz, hx + dx, vy, hz + dz, edge ? cobble : wall, max_y);
+                if (edge) {
+                    for (int dy = 1; dy <= 3; dy++) {
+                        bool win = (dy == 2 && !corner && (dx == 3 || dz == 3));
+                        set_wblk(c, bwx, bwz, hx + dx, vy + dy, hz + dz,
+                                 corner ? log : (win ? BLOCK_GLASS : wall), max_y);
+                    }
+                }
+                set_wblk(c, bwx, bwz, hx + dx, vy + 4, hz + dz,
+                         (dx >= 1 && dx <= 5 && dz >= 1 && dz <= 5) ? wall : slab, max_y);
+                if (dx >= 2 && dx <= 4 && dz >= 2 && dz <= 4) {
+                    set_wblk(c, bwx, bwz, hx + dx, vy + 5, hz + dz, slab, max_y);
+                }
+            }
+        }
+        int32_t ddx = vx + cottages[ci][2], ddz = vz + cottages[ci][3];
+        set_wblk(c, bwx, bwz, ddx, vy + 1, ddz, BLOCK_DOOR, max_y);
+        set_wblk(c, bwx, bwz, ddx, vy + 2, ddz, BLOCK_AIR, max_y);
+        set_wblk(c, bwx, bwz, hx + 3, vy + 3, hz + 3, BLOCK_TORCH, max_y);
+        set_wblk(c, bwx, bwz, hx + 1, vy + 1, hz + 1, (ci == 0) ? BLOCK_CRAFTING_TABLE : BLOCK_FURNACE, max_y);
+        set_wblk(c, bwx, bwz, hx + 5, vy + 1, hz + 5, BLOCK_BED, max_y);
+    }
+
+    /* 4. Blacksmith / Forge [vx-12..vx-5] x [vz-11..vz-5] */
+    {
+        int32_t bx = vx - 12, bz = vz - 11;
+        level_foundation(c, bwx, bwz, bx, bz, bx + 7, bz + 6, vy, cobble, 5, max_y);
+        for (int dx = 0; dx <= 7; dx++) {
+            for (int dz = 0; dz <= 6; dz++) {
+                set_wblk(c, bwx, bwz, bx + dx, vy, bz + dz, cobble, max_y);
+                set_wblk(c, bwx, bwz, bx + dx, vy + 4, bz + dz, cobble, max_y);
+                if (dx == 0 || dx == 7 || dz == 0) {
+                    for (int dy = 1; dy <= 3; dy++) {
+                        set_wblk(c, bwx, bwz, bx + dx, vy + dy, bz + dz, cobble, max_y);
+                    }
+                }
+            }
+        }
+        for (int dy = 1; dy <= 3; dy++) {
+            set_wblk(c, bwx, bwz, bx, vy + dy, bz + 6, log, max_y);
+            set_wblk(c, bwx, bwz, bx + 7, vy + dy, bz + 6, log, max_y);
+        }
+        set_wblk(c, bwx, bwz, bx + 2, vy, bz + 2, BLOCK_LAVA, max_y);
+        set_wblk(c, bwx, bwz, bx + 1, vy + 1, bz + 1, BLOCK_FURNACE, max_y);
+        set_wblk(c, bwx, bwz, bx + 2, vy + 1, bz + 1, BLOCK_FURNACE, max_y);
+        set_wblk(c, bwx, bwz, bx + 5, vy + 1, bz + 2, BLOCK_CHEST, max_y);
+        set_wblk(c, bwx, bwz, bx + 4, vy + 3, bz + 1, BLOCK_TORCH, max_y);
+    }
+
+    /* 5. Farm Plot [vx+5..vx+11] x [vz+5..vz+11] */
+    {
+        int32_t fx = vx + 5, fz = vz + 5;
+        level_foundation(c, bwx, bwz, fx, fz, fx + 6, fz + 6, vy, BLOCK_DIRT, 3, max_y);
+        for (int dx = 0; dx <= 6; dx++) {
+            for (int dz = 0; dz <= 6; dz++) {
+                bool border = (dx == 0 || dx == 6 || dz == 0 || dz == 6);
+                if (border) {
+                    set_wblk(c, bwx, bwz, fx + dx, vy, fz + dz, log, max_y);
+                } else if (dx == 3) {
+                    set_wblk(c, bwx, bwz, fx + dx, vy, fz + dz, BLOCK_WATER, max_y);
+                } else {
+                    set_wblk(c, bwx, bwz, fx + dx, vy, fz + dz, BLOCK_FARMLAND, max_y);
+                    set_wblk(c, bwx, bwz, fx + dx, vy + 1, fz + dz, BLOCK_WHEAT, max_y);
+                    int lx = (fx + dx) - bwx, lz = (fz + dz) - bwz;
+                    if ((uint32_t)lx < CHUNK_W && (uint32_t)lz < CHUNK_D) {
+                        c->meta[chunk_idx(lx, vy + 1, lz)] = (uint8_t)(5 + ((dx + dz) & 2));
+                    }
+                }
+            }
+        }
+    }
+}
+
+static void build_desert_pyramid(Chunk *c, int32_t bwx, int32_t bwz,
+                                 int32_t sx, int sy, int32_t sz, uint8_t *max_y) {
+    if (sx + 6 < bwx || sx - 6 > bwx + 15 || sz + 6 < bwz || sz - 6 > bwz + 15) return;
+    level_foundation(c, bwx, bwz, sx - 5, sz - 5, sx + 5, sz + 5, sy, BLOCK_SANDSTONE, 7, max_y);
+    for (int layer = 0; layer <= 5; layer++) {
+        int r = 5 - layer;
+        for (int dx = -r; dx <= r; dx++) {
+            for (int dz = -r; dz <= r; dz++) {
+                bool shell = (layer == 0 || layer == 5 || dx == -r || dx == r || dz == -r || dz == r);
+                if (shell) {
+                    BlockId b = BLOCK_SANDSTONE;
+                    if (layer == 0 && ((abs(dx) == 2 && abs(dz) == 2) || (dx == 0 && dz == 0))) b = BLOCK_WOOL_BLUE;
+                    else if (layer == 0 && (abs(dx) + abs(dz) == 2)) b = BLOCK_WOOL_YELLOW;
+                    set_wblk(c, bwx, bwz, sx + dx, sy + layer, sz + dz, b, max_y);
+                }
+            }
+        }
+    }
+    set_wblk(c, bwx, bwz, sx, sy + 1, sz + 4, BLOCK_AIR, max_y);
+    set_wblk(c, bwx, bwz, sx, sy + 2, sz + 4, BLOCK_AIR, max_y);
+    set_wblk(c, bwx, bwz, sx, sy + 1, sz, BLOCK_CHEST, max_y);
+    set_wblk(c, bwx, bwz, sx - 2, sy + 2, sz - 2, BLOCK_TORCH, max_y);
+    set_wblk(c, bwx, bwz, sx + 2, sy + 2, sz - 2, BLOCK_TORCH, max_y);
+}
+
+static void build_watchtower(Chunk *c, int32_t bwx, int32_t bwz,
+                             int32_t sx, int sy, int32_t sz, uint8_t *max_y) {
+    if (sx + 3 < bwx || sx - 3 > bwx + 15 || sz + 3 < bwz || sz - 3 > bwz + 15) return;
+    level_foundation(c, bwx, bwz, sx - 2, sz - 2, sx + 2, sz + 2, sy, BLOCK_COBBLESTONE, 12, max_y);
+    for (int dy = 1; dy <= 8; dy++) {
+        for (int dx = -2; dx <= 2; dx++) {
+            for (int dz = -2; dz <= 2; dz++) {
+                bool edge = (dx == -2 || dx == 2 || dz == -2 || dz == 2);
+                bool corner = (dx == -2 || dx == 2) && (dz == -2 || dz == 2);
+                if (dy == 8) {
+                    set_wblk(c, bwx, bwz, sx + dx, sy + dy, sz + dz, BLOCK_OAK_PLANKS, max_y);
+                } else if (edge) {
+                    BlockId b = corner ? BLOCK_OAK_LOG : (dy <= 4 ? BLOCK_COBBLESTONE : BLOCK_OAK_PLANKS);
+                    set_wblk(c, bwx, bwz, sx + dx, sy + dy, sz + dz, b, max_y);
+                }
+            }
+        }
+        set_wblk(c, bwx, bwz, sx, sy + dy, sz - 1, BLOCK_LADDER, max_y);
+    }
+    set_wblk(c, bwx, bwz, sx, sy + 1, sz + 2, BLOCK_DOOR, max_y);
+    set_wblk(c, bwx, bwz, sx, sy + 2, sz + 2, BLOCK_AIR, max_y);
+    for (int dx = -2; dx <= 2; dx++) {
+        for (int dz = -2; dz <= 2; dz++) {
+            if ((dx == -2 || dx == 2 || dz == -2 || dz == 2) && (((dx + dz) & 1) == 0)) {
+                set_wblk(c, bwx, bwz, sx + dx, sy + 9, sz + dz, BLOCK_COBBLESTONE, max_y);
+            }
+        }
+    }
+    set_wblk(c, bwx, bwz, sx - 2, sy + 10, sz - 2, BLOCK_TORCH, max_y);
+    set_wblk(c, bwx, bwz, sx + 2, sy + 10, sz + 2, BLOCK_TORCH, max_y);
+    set_wblk(c, bwx, bwz, sx + 1, sy + 9, sz + 1, BLOCK_CHEST, max_y);
+}
+
+static void build_ruined_portal(Chunk *c, int32_t bwx, int32_t bwz,
+                                int32_t sx, int sy, int32_t sz, uint8_t *max_y) {
+    if (sx + 4 < bwx || sx - 4 > bwx + 15 || sz + 4 < bwz || sz - 4 > bwz + 15) return;
+    level_foundation(c, bwx, bwz, sx - 3, sz - 3, sx + 3, sz + 3, sy, BLOCK_MOSSY_COBBLE, 6, max_y);
+    for (int dx = -1; dx <= 2; dx++) {
+        set_wblk(c, bwx, bwz, sx + dx, sy + 1, sz, BLOCK_OBSIDIAN, max_y);
+        if (dx < 2) set_wblk(c, bwx, bwz, sx + dx, sy + 5, sz, BLOCK_OBSIDIAN, max_y);
+    }
+    for (int dy = 2; dy <= 4; dy++) {
+        set_wblk(c, bwx, bwz, sx - 1, sy + dy, sz, BLOCK_OBSIDIAN, max_y);
+        if (dy <= 3) set_wblk(c, bwx, bwz, sx + 2, sy + dy, sz, BLOCK_OBSIDIAN, max_y);
+    }
+    set_wblk(c, bwx, bwz, sx, sy, sz + 1, BLOCK_LAVA, max_y);
+    set_wblk(c, bwx, bwz, sx - 2, sy + 1, sz - 1, BLOCK_GLOWSTONE, max_y);
+    set_wblk(c, bwx, bwz, sx + 2, sy + 1, sz + 2, BLOCK_CHEST, max_y);
+}
+
+static void place_region_structures(World *w, Chunk *c, int32_t bwx, int32_t bwz,
+                                    const int surf_y[CHUNK_W][CHUNK_D], uint8_t *max_y) {
+    const int REG = 80; /* 5x5 chunks */
+    int32_t rx0 = cz_div_floor(bwx - 16, REG);
+    int32_t rx1 = cz_div_floor(bwx + 31, REG);
+    int32_t rz0 = cz_div_floor(bwz - 16, REG);
+    int32_t rz1 = cz_div_floor(bwz + 31, REG);
+
+    for (int32_t rz = rz0; rz <= rz1; rz++) {
+        for (int32_t rx = rx0; rx <= rx1; rx++) {
+            if (rx == 0 && rz == 0) {
+                /* Guaranteed scenic village near spawn (~2.5 chunks from origin) */
+                int32_t vx = 40, vz = 40;
+                BiomeId vb = BIOME_PLAINS;
+                int vy = sample_height(w->seed, vx, vz, &vb);
+                if (vb == BIOME_OCEAN || vy < SEA_LEVEL + 2) {
+                    vb = BIOME_PLAINS;
+                    vy = SEA_LEVEL + 3;
+                }
+                build_village(c, bwx, bwz, surf_y, vx, vy, vz, vb, max_y);
+                continue;
+            }
+            uint32_t rh = hash3(w->seed ^ 0x77112233u, rx, 0, rz);
+            int32_t sx = rx * REG + 20 + (int32_t)(rh % 40u);
+            int32_t sz = rz * REG + 20 + (int32_t)((rh >> 8) % 40u);
+            BiomeId sb = BIOME_PLAINS;
+            int sh = sample_height(w->seed, sx, sz, &sb);
+            if (sb == BIOME_OCEAN || sh < SEA_LEVEL + 2 || sh > SEA_LEVEL + 24) continue;
+
+            uint32_t kind = rh & 3u;
+            if (kind == 0u && (sb == BIOME_PLAINS || sb == BIOME_FOREST || sb == BIOME_DESERT || sb == BIOME_TAIGA)) {
+                build_village(c, bwx, bwz, surf_y, sx, sh, sz, sb, max_y);
+            } else if (kind == 1u) {
+                if (sb == BIOME_DESERT) build_desert_pyramid(c, bwx, bwz, sx, sh, sz, max_y);
+                else if (sb == BIOME_SWAMP || sb == BIOME_FOREST) build_ruined_portal(c, bwx, bwz, sx, sh, sz, max_y);
+                else build_watchtower(c, bwx, bwz, sx, sh, sz, max_y);
+            }
+        }
+    }
 }
 
 static bool is_safe_flat_spawn(uint32_t seed, int32_t x, int32_t z, int *out_h, BiomeId *out_b) {
@@ -543,8 +842,9 @@ static bool chunk_col_clear_at(World *w, Chunk *tmp, int32_t x, int32_t z, int h
     BlockId b1 = (BlockId)tmp->blocks[chunk_idx(lx, h + 1, lz)];
     BlockId b2 = (BlockId)tmp->blocks[chunk_idx(lx, h + 2, lz)];
     BlockId b3 = (BlockId)tmp->blocks[chunk_idx(lx, h + 3, lz)];
-    return block_is_solid(g) && !block_is_fluid(g) &&
-           b1 == BLOCK_AIR && b2 == BLOCK_AIR && b3 == BLOCK_AIR;
+    bool nat = (g == BLOCK_GRASS || g == BLOCK_DIRT || g == BLOCK_SAND ||
+                g == BLOCK_STONE || g == BLOCK_SNOW_BLOCK);
+    return nat && b1 == BLOCK_AIR && b2 == BLOCK_AIR && b3 == BLOCK_AIR;
 }
 
 void worldgen_find_spawn(World *w, float *out_x, float *out_y, float *out_z) {

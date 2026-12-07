@@ -159,6 +159,57 @@ static void mark_neighbors_dirty(World *w, int32_t cx, int32_t cz) {
     }
 }
 
+static void populate_structure_chests(World *w, const Chunk *c) {
+    if (!memchr(c->blocks, BLOCK_CHEST, CHUNK_VOLUME)) return;
+    int top = (int)c->max_y;
+    if (top >= CHUNK_H) top = CHUNK_H - 1;
+    for (int y = 0; y <= top; y++) {
+        for (int z = 0; z < CHUNK_D; z++) {
+            for (int x = 0; x < CHUNK_W; x++) {
+                if (c->blocks[chunk_idx(x, y, z)] != BLOCK_CHEST) continue;
+                int32_t wx = c->cx * CHUNK_W + x;
+                int32_t wz = c->cz * CHUNK_D + z;
+                if (world_get_block_entity(w, wx, y, wz)) continue;
+                BlockEntity *be = world_create_block_entity(w, BE_CHEST, wx, y, wz);
+                if (!be) return;
+
+                uint32_t h = w->seed ^ ((uint32_t)wx * 374761393u) ^ ((uint32_t)y * 668265263u) ^ ((uint32_t)wz * 2147483647u);
+                h = (h ^ (h >> 13)) * 1274126177u;
+
+                static const struct { ItemId id; uint8_t min_c; uint8_t max_c; } loot_pool[] = {
+                    {ITEM_IRON_INGOT, 2, 6},
+                    {ITEM_COAL, 3, 9},
+                    {ITEM_BREAD, 2, 5},
+                    {ITEM_APPLE, 2, 4},
+                    {(ItemId)BLOCK_TORCH, 4, 12},
+                    {ITEM_GOLD_INGOT, 1, 4},
+                    {ITEM_ARROW, 4, 10},
+                    {ITEM_DIAMOND, 1, 2},
+                    {ITEM_IRON_PICKAXE, 1, 1},
+                    {ITEM_STONE_SWORD, 1, 1},
+                    {ITEM_IRON_SWORD, 1, 1},
+                    {(ItemId)BLOCK_OAK_LOG, 4, 8}
+                };
+                int n_items = 4 + (int)(h % 3u);
+                for (int k = 0; k < n_items && k < CHEST_SLOTS; k++) {
+                    h = (h ^ (h >> 15)) * 2246822519u;
+                    int idx = (int)(h % (sizeof(loot_pool) / sizeof(loot_pool[0])));
+                    ItemId item = loot_pool[idx].id;
+                    uint8_t lo = loot_pool[idx].min_c;
+                    uint8_t hi = loot_pool[idx].max_c;
+                    uint8_t cnt = (lo == hi) ? lo : (uint8_t)(lo + ((h >> 8) % (uint32_t)(hi - lo + 1)));
+                    int slot = (int)((h >> 16) % CHEST_SLOTS);
+                    if (be->data.chest.slots[slot].id == ITEM_NONE) {
+                        be->data.chest.slots[slot].id = item;
+                        be->data.chest.slots[slot].count = cnt;
+                        be->data.chest.slots[slot].durability = item_get_def(item)->max_durability;
+                    }
+                }
+            }
+        }
+    }
+}
+
 static void install_chunk(World *w, Chunk *c) {
     int slot = chunk_slot(c->cx, c->cz);
     Chunk *old = w->chunks[slot];
@@ -170,6 +221,7 @@ static void install_chunk(World *w, Chunk *c) {
     }
     c->loaded = true;
     w->chunks[slot] = c;
+    populate_structure_chests(w, c);
     mark_neighbors_dirty(w, c->cx, c->cz);
 }
 

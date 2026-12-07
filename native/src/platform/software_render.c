@@ -405,29 +405,55 @@ void renderer_end_frame(Renderer *r) { (void)r; }
 
 typedef struct { float x, y, z, u, v; uint8_t r, g, b, a; } RenderVert3D;
 
+static inline bool project_vert(const Renderer *r, Vec3 p, float *ox, float *oy, float *oz) {
+    Vec3 rel = vec3_sub(p, r->cam_pos);
+    float z = vec3_dot(rel, r->cam_fwd);
+    if (z <= 0.15f || z >= 24.0f) return false;
+    float inv_z = 1.0f / z;
+    float sx = vec3_dot(rel, r->cam_right) * inv_z / (r->aspect * r->tan_half_fov);
+    float sy = vec3_dot(rel, r->cam_up) * inv_z / r->tan_half_fov;
+    *ox = (sx * 0.5f + 0.5f) * (float)SW_W;
+    *oy = (0.5f - sy * 0.5f) * (float)SW_H;
+    *oz = z;
+    return true;
+}
+
 void renderer_draw_3d_tris(Renderer *r, const RenderVert3D *verts, int vert_count) {
     if (!r || !verts || vert_count < 3) return;
     for (int i = 0; i + 2 < vert_count; i += 3) {
-        Vec3 c = {
-            (verts[i].x + verts[i + 1].x + verts[i + 2].x) * (1.0f / 3.0f),
-            (verts[i].y + verts[i + 1].y + verts[i + 2].y) * (1.0f / 3.0f),
-            (verts[i].z + verts[i + 1].z + verts[i + 2].z) * (1.0f / 3.0f)
-        };
-        Vec3 rel = vec3_sub(c, r->cam_pos);
-        float z = vec3_dot(rel, r->cam_fwd);
-        if (z <= 0.15f || z >= 24.0f) continue;
-        int px = (int)((vec3_dot(rel, r->cam_right) / (z * r->aspect * r->tan_half_fov) * 0.5f + 0.5f) * SW_W);
-        int py = (int)((0.5f - vec3_dot(rel, r->cam_up) / (z * r->tan_half_fov) * 0.5f) * SW_H);
-        int rad = cz_clampi((int)(3.5f / z), 1, 5);
+        float x0, y0, z0, x1, y1, z1, x2, y2, z2;
+        if (!project_vert(r, (Vec3){verts[i].x, verts[i].y, verts[i].z}, &x0, &y0, &z0) ||
+            !project_vert(r, (Vec3){verts[i+1].x, verts[i+1].y, verts[i+1].z}, &x1, &y1, &z1) ||
+            !project_vert(r, (Vec3){verts[i+2].x, verts[i+2].y, verts[i+2].z}, &x2, &y2, &z2)) {
+            continue;
+        }
+
+        float area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
+        if (fabsf(area) < 0.01f) continue;
+
+        int min_x = cz_clampi((int)floorf(fminf(x0, fminf(x1, x2))), 0, SW_W - 1);
+        int max_x = cz_clampi((int)ceilf(fmaxf(x0, fmaxf(x1, x2))), 0, SW_W - 1);
+        int min_y = cz_clampi((int)floorf(fminf(y0, fminf(y1, y2))), 0, SW_H - 1);
+        int max_y = cz_clampi((int)ceilf(fmaxf(y0, fmaxf(y1, y2))), 0, SW_H - 1);
+
+        float inv_area = 1.0f / area;
         uint32_t col = pack_xrgb(verts[i].r, verts[i].g, verts[i].b);
-        for (int dy = -rad; dy <= rad; dy++) {
-            int yy = py + dy;
-            if ((unsigned)yy >= SW_H) continue;
-            for (int dx = -rad; dx <= rad; dx++) {
-                int xx = px + dx;
-                if ((unsigned)xx >= SW_W) continue;
-                int idx = yy * SW_W + xx;
-                if (z < r->zbuf[idx]) { r->zbuf[idx] = z; r->color3d[idx] = col; }
+
+        for (int py = min_y; py <= max_y; py++) {
+            float cy = (float)py + 0.5f;
+            for (int px = min_x; px <= max_x; px++) {
+                float cx = (float)px + 0.5f;
+                float w0 = ((x1 - cx) * (y2 - cy) - (y1 - cy) * (x2 - cx)) * inv_area;
+                float w1 = ((x2 - cx) * (y0 - cy) - (y2 - cy) * (x0 - cx)) * inv_area;
+                float w2 = 1.0f - w0 - w1;
+                if (w0 < -0.001f || w1 < -0.001f || w2 < -0.001f) continue;
+
+                float z = w0 * z0 + w1 * z1 + w2 * z2;
+                int idx = py * SW_W + px;
+                if (z < r->zbuf[idx]) {
+                    r->zbuf[idx] = z;
+                    r->color3d[idx] = col;
+                }
             }
         }
     }

@@ -168,6 +168,55 @@ static void break_block_at(GameState *gs, int32_t bx, int32_t by, int32_t bz, Bl
     fluids_schedule_around(gs->world, bx, by, bz);
 }
 
+static bool ray_aabb_intersect(Vec3 orig, Vec3 dir, AABB box, float max_dist, float *out_t) {
+    float tmin = 0.0f;
+    float tmax = max_dist;
+    const float o[3] = {orig.x, orig.y, orig.z};
+    const float d[3] = {dir.x, dir.y, dir.z};
+    const float bmin[3] = {box.min_x, box.min_y, box.min_z};
+    const float bmax[3] = {box.max_x, box.max_y, box.max_z};
+
+    for (int i = 0; i < 3; i++) {
+        if (fabsf(d[i]) < 1e-6f) {
+            if (o[i] < bmin[i] || o[i] > bmax[i]) return false;
+        } else {
+            float inv = 1.0f / d[i];
+            float t1 = (bmin[i] - o[i]) * inv;
+            float t2 = (bmax[i] - o[i]) * inv;
+            if (t1 > t2) { float tmp = t1; t1 = t2; t2 = tmp; }
+            if (t1 > tmin) tmin = t1;
+            if (t2 < tmax) tmax = t2;
+            if (tmin > tmax) return false;
+        }
+    }
+    *out_t = tmin;
+    return true;
+}
+
+static int raycast_mob(const GameState *gs, Vec3 origin, Vec3 dir, float max_dist, float *out_dist) {
+    int best_idx = -1;
+    float best_t = max_dist + 1.0f;
+
+    for (int i = 0; i < MAX_MOBS; i++) {
+        const Mob *m = &gs->mobs[i];
+        if (!m->active) continue;
+
+        float hw = (m->width > 0.0f ? m->width * 0.5f : 0.35f) + 0.30f;
+        float mh = (m->height > 0.0f ? m->height : 1.0f);
+        AABB box = {
+            m->x - hw, m->y - 0.15f, m->z - hw,
+            m->x + hw, m->y + mh + 0.25f, m->z + hw
+        };
+        float t = 0.0f;
+        if (ray_aabb_intersect(origin, dir, box, max_dist, &t) && t < best_t) {
+            best_t = t;
+            best_idx = i;
+        }
+    }
+    if (best_idx >= 0 && out_dist) *out_dist = best_t;
+    return best_idx;
+}
+
 void gameplay_update_interaction(GameState *gs, float dt) {
     if (!gs || !gs->world) return;
     Player *p = &gs->player;
@@ -188,17 +237,40 @@ void gameplay_update_interaction(GameState *gs, float dt) {
     bool attack_pressed = in->pressed[ACT_R1] || in->pressed[ACT_R2];
     bool attack_held = in->down[ACT_R1] || in->down[ACT_R2];
 
+    const float melee_reach = 4.2f;
+    float max_mob_dist = (p->target.hit && p->target.dist < melee_reach) ? p->target.dist : melee_reach;
+    float mob_dist = 0.0f;
+    int hit_mob = raycast_mob(gs, origin, look, max_mob_dist, &mob_dist);
+
     if (attack_pressed) {
         p->swing_timer = 0.25f;
-        if (p->attack_cooldown <= 0.0f && combat_player_melee_attack(gs)) {
-            p->attack_cooldown = 0.35f;
+        if (hit_mob >= 0) {
+            if (p->attack_cooldown <= 0.0f) {
+                float dmg = (held_def && held_def->attack_damage > 0.0f) ? held_def->attack_damage : 1.0f;
+                bool crit = (!p->on_ground && !p->in_water && p->vy < -0.5f);
+                if (crit) dmg *= 1.5f;
+
+                Mob *target = &gs->mobs[hit_mob];
+                float dx = target->x - p->x;
+                float dz = target->z - p->z;
+                float hlen = sqrtf(dx * dx + dz * dz);
+                if (hlen < 0.01f) hlen = 1.0f;
+                float kb_strength = crit ? 7.0f : 5.2f;
+
+                combat_damage_mob(gs, hit_mob, dmg, (dx / hlen) * kb_strength, 4.2f, (dz / hlen) * kb_strength);
+                if (crit) {
+                    particles_spawn_burst(gs->particles, target->x, target->y + target->height * 0.7f, target->z, 255, 230, 80, 10);
+                }
+                inventory_damage_held_tool(&p->inv);
+                p->attack_cooldown = 0.35f;
+            }
             p->breaking = false;
             p->break_progress = 0.0f;
             return;
         }
     }
 
-    if (attack_held && p->target.hit) {
+    if (attack_held && p->target.hit && hit_mob < 0) {
         int32_t bx = p->target.bx, by = p->target.by, bz = p->target.bz;
         if (gs->mode == GAMEMODE_CREATIVE) {
             if (attack_pressed || p->place_cooldown <= 0.0f) {
