@@ -601,6 +601,129 @@ static void prop_villages_and_structures(void) {
     }
 }
 
+/* -------------------------------------------------------------------------
+ * Property 11: Mob Facing-vs-Velocity Alignment (WANDER, FLEE, CHASE)
+ * ------------------------------------------------------------------------- */
+static void prop_mob_facing_velocity(void) {
+    World *w = world_create(777, NULL);
+    world_update_streaming(w, 8.5f, 8.5f, 1);
+    for (int x = 0; x < 16; x++) {
+        for (int z = 0; z < 16; z++) {
+            world_set_block(w, x, 60, z, BLOCK_GRASS, 0);
+            for (int y = 61; y <= 65; y++) {
+                world_set_block(w, x, y, z, BLOCK_AIR, 0);
+            }
+        }
+    }
+
+    GameState gs;
+    memset(&gs, 0, sizeof(gs));
+    gs.world = w;
+    gs.mode = GAMEMODE_SURVIVAL;
+    gs.difficulty = DIFF_NORMAL;
+    player_init(&gs.player, 8.5f, 61.0f, 8.5f, GAMEMODE_SURVIVAL);
+
+    for (int trial = 0; trial < 200; trial++) {
+        mobs_init(&gs);
+
+        /* 1. FLEE: hit passive animal from random angle */
+        float px = 8.5f + rng_f(-2.0f, 2.0f);
+        float pz = 8.5f + rng_f(-2.0f, 2.0f);
+        if (fabsf(px - gs.player.x) < 0.2f && fabsf(pz - gs.player.z) < 0.2f) px += 1.0f;
+        int pidx = mobs_spawn(&gs, MOB_PIG, px, 61.0f, pz);
+        PROP_ASSERT(pidx >= 0, "mobs_spawn pig succeeds");
+        gs.mobs[pidx].on_ground = true;
+        combat_damage_mob(&gs, pidx, 1.0f, 0.0f, 0.0f, 0.0f);
+        for (int t = 0; t < 15; t++) mobs_update(&gs, 0.016f);
+        Mob *pig = &gs.mobs[pidx];
+        float hspeed2 = pig->vx * pig->vx + pig->vz * pig->vz;
+        if (hspeed2 > 0.01f) {
+            float dot = (-sinf(pig->yaw)) * pig->vx + cosf(pig->yaw) * pig->vz;
+            PROP_ASSERT(dot > 0.0f, "Fleeing animal faces forward along its velocity");
+        }
+
+        /* 2. WANDER: animal wandering at random target_yaw */
+        mobs_init(&gs);
+        int cidx = mobs_spawn(&gs, MOB_COW, 8.5f, 61.0f, 8.5f);
+        PROP_ASSERT(cidx >= 0, "mobs_spawn cow succeeds");
+        Mob *cow = &gs.mobs[cidx];
+        cow->on_ground = true;
+        cow->ai_state = MOB_AI_WANDER;
+        cow->ai_timer = 1.5f;
+        cow->yaw = cow->target_yaw = rng_f(-(float)M_PI, (float)M_PI);
+        for (int t = 0; t < 5; t++) mobs_update(&gs, 0.016f);
+        hspeed2 = cow->vx * cow->vx + cow->vz * cow->vz;
+        if (hspeed2 > 0.01f) {
+            float dot = (-sinf(cow->yaw)) * cow->vx + cosf(cow->yaw) * cow->vz;
+            PROP_ASSERT(dot > 0.0f, "Wandering animal faces forward along its velocity");
+        }
+
+        /* 3. CHASE: zombie chasing player from random offset */
+        mobs_init(&gs);
+        float ang = rng_f(0.0f, 6.28318f);
+        int zidx = mobs_spawn(&gs, MOB_ZOMBIE, 8.5f + cosf(ang) * 4.5f, 61.0f, 8.5f + sinf(ang) * 4.5f);
+        PROP_ASSERT(zidx >= 0, "mobs_spawn zombie succeeds");
+        Mob *zom = &gs.mobs[zidx];
+        zom->on_ground = true;
+        zom->yaw = zom->target_yaw = atan2f(-(gs.player.x - zom->x), gs.player.z - zom->z);
+        for (int t = 0; t < 15; t++) mobs_update(&gs, 0.016f);
+        hspeed2 = zom->vx * zom->vx + zom->vz * zom->vz;
+        if (hspeed2 > 0.01f) {
+            float dot = (-sinf(zom->yaw)) * zom->vx + cosf(zom->yaw) * zom->vz;
+            PROP_ASSERT(dot > 0.0f, "Chasing zombie faces forward along its velocity");
+        }
+    }
+
+    world_destroy(w);
+}
+
+/* -------------------------------------------------------------------------
+ * Property 12: Skeleton Arrow Ballistic Aim & Swept Hit Detection
+ * ------------------------------------------------------------------------- */
+static void prop_skeleton_arrow_hits_player(void) {
+    World *w = world_create(888, NULL);
+    world_update_streaming(w, 8.5f, 8.5f, 1);
+    for (int x = -8; x < 24; x++) {
+        for (int z = -8; z < 24; z++) {
+            world_set_block(w, x, 60, z, BLOCK_GRASS, 0);
+            for (int y = 61; y <= 66; y++) {
+                world_set_block(w, x, y, z, BLOCK_AIR, 0);
+            }
+        }
+    }
+
+    for (int trial = 0; trial < 20; trial++) {
+        GameState gs;
+        memset(&gs, 0, sizeof(gs));
+        gs.world = w;
+        gs.mode = GAMEMODE_SURVIVAL;
+        gs.difficulty = DIFF_NORMAL;
+        player_init(&gs.player, 8.5f, 61.0f, 8.5f, GAMEMODE_SURVIVAL);
+        gs.player.on_ground = true;
+        mobs_init(&gs);
+
+        float dist = rng_f(8.0f, 12.0f);
+        float ang = rng_f(0.0f, 6.28318f);
+        int sidx = mobs_spawn(&gs, MOB_SKELETON, 8.5f + cosf(ang) * dist, 61.0f, 8.5f + sinf(ang) * dist);
+        PROP_ASSERT(sidx >= 0, "mobs_spawn skeleton succeeds");
+        gs.mobs[sidx].on_ground = true;
+        gs.mobs[sidx].attack_cooldown = 0.05f;
+
+        bool hit_landed = false;
+        for (int step = 0; step < 150; step++) {
+            mobs_update(&gs, 0.033f);
+            projectiles_update(&gs, 0.033f);
+            if (gs.player.health < 20.0f) {
+                hit_landed = true;
+                break;
+            }
+        }
+        PROP_ASSERT(hit_landed, "Skeleton arrow hits stationary Survival player 8-12 blocks away");
+    }
+
+    world_destroy(w);
+}
+
 int main(void) {
     double t0 = platform_get_time_sec();
     blocks_init();
@@ -635,7 +758,13 @@ int main(void) {
     prop_villages_and_structures();
     printf("PASS prop_villages_and_structures (10 seeds)\n");
 
+    prop_mob_facing_velocity();
+    printf("PASS prop_mob_facing_velocity (200 trials)\n");
+
+    prop_skeleton_arrow_hits_player();
+    printf("PASS prop_skeleton_arrow_hits_player (20 trials)\n");
+
     double elapsed = platform_get_time_sec() - t0;
-    printf("ALL 10 PROPERTY SUITES PASSED (%d assertions) in %.3fs\n", g_checks, elapsed);
+    printf("ALL 12 PROPERTY SUITES PASSED (%d assertions) in %.3fs\n", g_checks, elapsed);
     return 0;
 }

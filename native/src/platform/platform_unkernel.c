@@ -302,13 +302,18 @@ void input_poll(InputState *in, bool *out_quit) {
 }
 
 /* =========================================================================
- * ALSA Raw PCM Audio (/dev/snd/pcmC0D0p)
+ * ALSA Raw PCM Audio (/dev/snd/pcmC0D0p) — Synced with ui_io/audio.c
  * ========================================================================= */
 
 #define AUDIO_SAMPLE_RATE 22050
 #define SND_PERIOD 512
 #define SND_PERIODS 4
-#define MAX_VOICES 16
+#define MAX_SFX_VOICES    16
+#define MAX_PIANO_VOICES  8
+#define MAX_PAD_VOICES    3
+#define SIN_LUT_SIZE      1024
+#define SIN_LUT_MASK      (SIN_LUT_SIZE - 1)
+#define REVERB_BUF_LEN    2048
 
 typedef struct {
     bool active;
@@ -316,16 +321,228 @@ typedef struct {
     float elapsed;
     float duration;
     float volume;
+    float pitch_mul;
     float phase;
     float phase2;
-    float lp_state;
+    float lp1;
+    float lp2;
     uint32_t rng;
-} Voice;
+} SfxVoice;
+
+typedef struct {
+    bool active;
+    float freq;
+    float phase;
+    float amp;
+    float env;
+    float attack;
+    float decay_rate;
+    float bright;
+} PianoVoice;
+
+typedef struct {
+    float freq;
+    float target_freq;
+    float phase;
+    float env;
+    float target_env;
+} PadVoice;
+
+typedef struct {
+    PianoVoice piano[MAX_PIANO_VOICES];
+    PadVoice pad[MAX_PAD_VOICES];
+    float step_timer;
+    float phrase_rest;
+    int chord_idx;
+    int beat_in_chord;
+    int phrase_notes_left;
+    int last_melody_idx;
+    uint32_t rng;
+    int16_t reverb_buf[REVERB_BUF_LEN];
+    int reverb_pos;
+    float reverb_lp;
+} AmbientMusic;
 
 static int g_snd_fd = -1;
 static uint32_t g_snd_buffer = SND_PERIOD * SND_PERIODS;
-static Voice g_voices[MAX_VOICES];
+static SfxVoice g_voices[MAX_SFX_VOICES];
+static AmbientMusic g_music;
+static float g_sin_lut[SIN_LUT_SIZE];
 static float g_master_vol = 0.8f;
+static float g_dc_prev_in = 0.0f;
+static float g_dc_prev_out = 0.0f;
+static uint32_t g_trigger_rng = 0xA341316Cu;
+
+static inline uint32_t xorshift32(uint32_t *s) {
+    uint32_t x = *s;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    *s = x ? x : 0x6D2B79F5u;
+    return *s;
+}
+
+static inline float rand_signed(uint32_t *s) {
+    return ((float)(xorshift32(s) & 0xFFFFu) / 32767.5f) - 1.0f;
+}
+
+static inline float rand_unit(uint32_t *s) {
+    return (float)(xorshift32(s) & 0xFFFFu) / 65535.0f;
+}
+
+static inline float fast_sin(float phase_turns) {
+    float p = phase_turns - floorf(phase_turns);
+    float idx_f = p * (float)SIN_LUT_SIZE;
+    int idx = (int)idx_f;
+    float frac = idx_f - (float)idx;
+    float a = g_sin_lut[idx & SIN_LUT_MASK];
+    float b = g_sin_lut[(idx + 1) & SIN_LUT_MASK];
+    return a + (b - a) * frac;
+}
+
+static inline float soft_clip(float x) {
+    float y = x * 1.15f;
+    return y / (1.0f + fabsf(y));
+}
+
+static float midi_to_hz(int midi) {
+    return 440.0f * powf(2.0f, ((float)midi - 69.0f) / 12.0f);
+}
+
+static const int g_chords[8][4] = {
+    { 48, 55, 59, 64 }, { 45, 52, 59, 60 }, { 41, 48, 52, 57 }, { 43, 50, 52, 59 },
+    { 40, 47, 50, 55 }, { 45, 52, 55, 60 }, { 50, 57, 60, 64 }, { 43, 50, 55, 59 }
+};
+
+static const int g_melody_scale[10] = { 60, 62, 64, 67, 69, 71, 72, 74, 76, 79 };
+
+static void music_trigger_piano(int midi_note, float amp, float decay_sec) {
+    int slot = -1;
+    float quietest = 999.0f;
+    for (int i = 0; i < MAX_PIANO_VOICES; i++) {
+        if (!g_music.piano[i].active) { slot = i; break; }
+        float cur = g_music.piano[i].env * g_music.piano[i].amp;
+        if (cur < quietest) { quietest = cur; slot = i; }
+    }
+    if (slot < 0) return;
+
+    PianoVoice *pv = &g_music.piano[slot];
+    pv->active = true;
+    pv->freq = midi_to_hz(midi_note) * (1.0f + rand_signed(&g_music.rng) * 0.0015f);
+    pv->phase = 0.0f;
+    pv->amp = amp;
+    pv->env = 0.0f;
+    pv->attack = 0.0f;
+    pv->decay_rate = expf(-1.0f / (decay_sec * (float)AUDIO_SAMPLE_RATE));
+    pv->bright = 1.0f;
+}
+
+static void music_init(void) {
+    memset(&g_music, 0, sizeof(g_music));
+    g_music.rng = 0x418C027Eu;
+    g_music.step_timer = 1.2f;
+    g_music.phrase_notes_left = 4;
+    g_music.last_melody_idx = 4;
+    g_music.pad[0].freq = g_music.pad[0].target_freq = midi_to_hz(48);
+    g_music.pad[1].freq = g_music.pad[1].target_freq = midi_to_hz(55);
+    g_music.pad[2].freq = g_music.pad[2].target_freq = midi_to_hz(64);
+    g_music.pad[0].target_env = 0.07f;
+    g_music.pad[1].target_env = 0.05f;
+    g_music.pad[2].target_env = 0.04f;
+}
+
+static void music_step_sequencer(void) {
+    const int *ch = g_chords[g_music.chord_idx];
+    if (g_music.phrase_rest > 0.0f) {
+        g_music.pad[0].target_env = 0.025f;
+        g_music.pad[1].target_env = 0.020f;
+        g_music.pad[2].target_env = 0.012f;
+        g_music.step_timer = g_music.phrase_rest;
+        g_music.phrase_rest = 0.0f;
+        g_music.phrase_notes_left = 3 + (int)(xorshift32(&g_music.rng) % 4u);
+        return;
+    }
+
+    if (g_music.beat_in_chord == 0) {
+        music_trigger_piano(ch[0], 0.24f, 4.2f);
+        music_trigger_piano(ch[1], 0.18f, 3.6f);
+        if ((xorshift32(&g_music.rng) & 3u) != 0u) music_trigger_piano(ch[2], 0.16f, 3.4f);
+        g_music.pad[0].target_freq = midi_to_hz(ch[0]);
+        g_music.pad[1].target_freq = midi_to_hz(ch[1]);
+        g_music.pad[2].target_freq = midi_to_hz(ch[3]);
+        g_music.pad[0].target_env = 0.068f;
+        g_music.pad[1].target_env = 0.048f;
+        g_music.pad[2].target_env = 0.036f;
+        g_music.step_timer = 0.85f + rand_unit(&g_music.rng) * 0.25f;
+    } else if (g_music.beat_in_chord == 1) {
+        music_trigger_piano(ch[3], 0.17f, 3.2f);
+        g_music.step_timer = 0.90f + rand_unit(&g_music.rng) * 0.30f;
+    } else {
+        if (g_music.phrase_notes_left > 0 && (xorshift32(&g_music.rng) % 10u) < 7u) {
+            int delta = (int)(xorshift32(&g_music.rng) % 5u) - 2;
+            int idx = cz_clampi(g_music.last_melody_idx + delta, 0, 9);
+            g_music.last_melody_idx = idx;
+            music_trigger_piano(g_melody_scale[idx], 0.15f + rand_unit(&g_music.rng) * 0.08f, 3.0f);
+            g_music.phrase_notes_left--;
+        }
+        g_music.step_timer = 0.95f + rand_unit(&g_music.rng) * 0.35f;
+    }
+
+    g_music.beat_in_chord++;
+    if (g_music.beat_in_chord >= 4) {
+        g_music.beat_in_chord = 0;
+        g_music.chord_idx = (g_music.chord_idx + 1) & 7;
+        if (g_music.chord_idx == 0 || g_music.chord_idx == 4) {
+            g_music.phrase_rest = 3.2f + rand_unit(&g_music.rng) * 2.4f;
+        }
+    }
+}
+
+static float music_next_sample(float dt) {
+    g_music.step_timer -= dt;
+    if (g_music.step_timer <= 0.0f) music_step_sequencer();
+
+    float dry = 0.0f;
+    for (int i = 0; i < MAX_PIANO_VOICES; i++) {
+        PianoVoice *pv = &g_music.piano[i];
+        if (!pv->active) continue;
+        if (pv->attack < 1.0f) {
+            pv->attack += dt * 72.0f;
+            if (pv->attack > 1.0f) pv->attack = 1.0f;
+            pv->env = pv->attack;
+        } else {
+            pv->env *= pv->decay_rate;
+            if (pv->env < 0.0008f) { pv->active = false; continue; }
+        }
+        pv->bright *= 0.99975f;
+        pv->phase += pv->freq * dt;
+        if (pv->phase >= 1.0f) pv->phase -= 1.0f;
+        float s1 = fast_sin(pv->phase);
+        float s2 = fast_sin(pv->phase * 2.0f);
+        float s3 = fast_sin(pv->phase * 3.0f);
+        dry += (s1 + (0.20f * pv->bright) * s2 + (0.055f * pv->bright * pv->bright) * s3) * pv->env * pv->amp;
+    }
+
+    for (int i = 0; i < MAX_PAD_VOICES; i++) {
+        PadVoice *pd = &g_music.pad[i];
+        pd->freq += (pd->target_freq - pd->freq) * 0.0004f;
+        pd->env += (pd->target_env - pd->env) * 0.00025f;
+        pd->phase += pd->freq * dt;
+        if (pd->phase >= 1.0f) pd->phase -= 1.0f;
+        dry += (fast_sin(pd->phase) + 0.14f * fast_sin(pd->phase * 2.0f)) * pd->env;
+    }
+
+    int pos = g_music.reverb_pos;
+    int t1 = (pos - 997) & (REVERB_BUF_LEN - 1);
+    int t2 = (pos - 1789) & (REVERB_BUF_LEN - 1);
+    float echo = ((float)g_music.reverb_buf[t1] * 0.62f + (float)g_music.reverb_buf[t2] * 0.38f) / 32767.0f;
+    g_music.reverb_lp += 0.28f * (echo - g_music.reverb_lp);
+    float fb = cz_clampf(dry + g_music.reverb_lp * 0.44f, -1.0f, 1.0f);
+    g_music.reverb_buf[pos] = (int16_t)(fb * 32767.0f);
+    g_music.reverb_pos = (pos + 1) & (REVERB_BUF_LEN - 1);
+
+    return (dry * 0.72f + g_music.reverb_lp * 0.48f) * 0.22f;
+}
 
 static struct snd_mask *hw_mask(struct snd_pcm_hw_params *p, int var) {
     return &p->masks[var - SNDRV_PCM_HW_PARAM_FIRST_MASK];
@@ -342,34 +559,31 @@ static void hw_set(struct snd_pcm_hw_params *p, int var, unsigned int val) {
         m->bits[val / 32] = 1u << (val % 32);
     } else {
         struct snd_interval *iv = hw_iv(p, var);
-        iv->min = val;
-        iv->max = val;
-        iv->openmin = 0;
-        iv->openmax = 0;
-        iv->integer = 1;
-        iv->empty = 0;
+        iv->min = val; iv->max = val; iv->openmin = 0; iv->openmax = 0; iv->integer = 1; iv->empty = 0;
     }
 }
 
 void audio_init(void) {
     memset(g_voices, 0, sizeof(g_voices));
-    int fd = open("/dev/snd/pcmC0D0p", O_WRONLY | O_NONBLOCK | O_CLOEXEC);
-    if (fd < 0) {
-        g_snd_fd = -1;
-        return;
+    g_dc_prev_in = 0.0f;
+    g_dc_prev_out = 0.0f;
+    for (int i = 0; i < SIN_LUT_SIZE; i++) {
+        g_sin_lut[i] = sinf((float)i * (2.0f * (float)M_PI / (float)SIN_LUT_SIZE));
     }
+    music_init();
+
+    int fd = open("/dev/snd/pcmC0D0p", O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) { g_snd_fd = -1; return; }
 
     int pver = SNDRV_PCM_VERSION;
     ioctl(fd, SNDRV_PCM_IOCTL_USER_PVERSION, &pver);
 
     struct snd_pcm_hw_params hw;
     memset(&hw, 0, sizeof(hw));
-    for (int i = 0; i <= SNDRV_PCM_HW_PARAM_LAST_MASK - SNDRV_PCM_HW_PARAM_FIRST_MASK; i++) {
+    for (int i = 0; i <= SNDRV_PCM_HW_PARAM_LAST_MASK - SNDRV_PCM_HW_PARAM_FIRST_MASK; i++)
         memset(hw.masks[i].bits, 0xff, sizeof(hw.masks[i].bits));
-    }
     for (int i = 0; i <= SNDRV_PCM_HW_PARAM_LAST_INTERVAL - SNDRV_PCM_HW_PARAM_FIRST_INTERVAL; i++) {
-        hw.intervals[i].min = 0;
-        hw.intervals[i].max = ~0u;
+        hw.intervals[i].min = 0; hw.intervals[i].max = ~0u;
     }
     hw.rmask = ~0u;
 
@@ -381,10 +595,7 @@ void audio_init(void) {
     hw_set(&hw, SNDRV_PCM_HW_PARAM_PERIOD_SIZE, SND_PERIOD);
     hw_set(&hw, SNDRV_PCM_HW_PARAM_PERIODS, SND_PERIODS);
 
-    if (ioctl(fd, SNDRV_PCM_IOCTL_HW_PARAMS, &hw) < 0) {
-        close(fd);
-        return;
-    }
+    if (ioctl(fd, SNDRV_PCM_IOCTL_HW_PARAMS, &hw) < 0) { close(fd); return; }
     g_snd_buffer = hw_iv(&hw, SNDRV_PCM_HW_PARAM_BUFFER_SIZE)->min;
 
     struct snd_pcm_sw_params sw;
@@ -394,14 +605,10 @@ void audio_init(void) {
     sw.avail_min = SND_PERIOD;
     sw.start_threshold = SND_PERIOD;
     sw.stop_threshold = g_snd_buffer;
-    sw.silence_size = 0;
     sw.boundary = g_snd_buffer;
-    if (ioctl(fd, SNDRV_PCM_IOCTL_SW_PARAMS, &sw) < 0 ||
-        ioctl(fd, SNDRV_PCM_IOCTL_PREPARE) < 0) {
-        close(fd);
-        return;
+    if (ioctl(fd, SNDRV_PCM_IOCTL_SW_PARAMS, &sw) < 0 || ioctl(fd, SNDRV_PCM_IOCTL_PREPARE) < 0) {
+        close(fd); return;
     }
-
     g_snd_fd = fd;
 }
 
@@ -413,134 +620,143 @@ void audio_shutdown(void) {
     }
 }
 
-void audio_set_master_volume(float vol) {
-    g_master_vol = cz_clampf(vol, 0.0f, 1.0f);
-}
-
-static float fast_randf(uint32_t *state) {
-    *state = (*state * 1664525u + 1013904223u);
-    return ((float)((*state >> 8) & 0xFFFF) / 32767.5f) - 1.0f;
-}
+void audio_set_master_volume(float vol) { g_master_vol = cz_clampf(vol, 0.0f, 1.0f); }
 
 static float sfx_duration(SfxId sfx) {
     switch (sfx) {
-        case SFX_BREAK:        return 0.16f;
-        case SFX_PLACE:        return 0.10f;
-        case SFX_STEP:         return 0.08f;
+        case SFX_BREAK:        return 0.19f;
+        case SFX_PLACE:        return 0.11f;
+        case SFX_STEP:         return 0.09f;
         case SFX_HURT:         return 0.22f;
-        case SFX_EAT:          return 0.28f;
-        case SFX_BOW:          return 0.24f;
-        case SFX_EXPLODE:      return 0.75f;
-        case SFX_CREEPER_HISS: return 0.90f;
-        case SFX_PICKUP:       return 0.14f;
-        case SFX_UI_MOVE:      return 0.04f;
-        case SFX_UI_CONFIRM:   return 0.14f;
-        case SFX_LEVEL_UP:     return 0.45f;
-        case SFX_SPLASH:       return 0.35f;
+        case SFX_EAT:          return 0.34f;
+        case SFX_BOW:          return 0.28f;
+        case SFX_EXPLODE:      return 0.95f;
+        case SFX_CREEPER_HISS: return 1.00f;
+        case SFX_PICKUP:       return 0.18f;
+        case SFX_UI_MOVE:      return 0.032f;
+        case SFX_UI_CONFIRM:   return 0.18f;
+        case SFX_LEVEL_UP:     return 0.58f;
+        case SFX_SPLASH:       return 0.38f;
         default:               return 0.10f;
     }
 }
 
-static float synth_voice(Voice *v, float dt) {
-    float u = v->elapsed / v->duration;
+static float synth_sfx_voice(SfxVoice *v, float dt) {
+    float t = v->elapsed, u = t / v->duration;
     if (u >= 1.0f) return 0.0f;
-
-    float env = 1.0f - u;
-    float noise = fast_randf(&v->rng);
-    float sample = 0.0f;
+    float atk = (t < 0.0025f) ? (t / 0.0025f) : 1.0f;
+    float env = 1.0f - u, noise = rand_signed(&v->rng), pm = v->pitch_mul, sample = 0.0f;
 
     switch (v->sfx) {
-        case SFX_BREAK:
-        case SFX_PLACE: {
-            float freq = (v->sfx == SFX_BREAK ? 140.0f : 190.0f) - 85.0f * u;
-            v->phase += freq * dt;
-            float thud = sinf(v->phase * 2.0f * (float)M_PI);
-            v->lp_state = v->lp_state * 0.68f + noise * 0.32f;
-            sample = (v->lp_state * 0.55f + thud * 0.45f) * (env * env);
+        case SFX_STEP: {
+            v->phase += (98.0f - 44.0f * u) * pm * dt;
+            float thud = fast_sin(v->phase) * expf(-u * 5.0f);
+            v->lp1 += 0.22f * (noise - v->lp1); v->lp2 += 0.07f * (noise - v->lp2);
+            sample = (thud * 0.36f + (v->lp1 - v->lp2) * fast_sin(u * 0.5f) * env * 0.52f) * atk;
             break;
         }
-        case SFX_STEP: {
-            v->lp_state = v->lp_state * 0.75f + noise * 0.25f;
-            sample = v->lp_state * sinf(u * (float)M_PI) * 0.45f;
+        case SFX_BREAK: {
+            v->phase += (175.0f - 85.0f * u) * pm * dt;
+            float knock = fast_sin(v->phase) * expf(-u * 6.5f);
+            float burst = (u < 0.45f) ? (1.0f - u / 0.45f) : (0.75f * (1.0f - (u - 0.45f) / 0.55f));
+            v->lp1 += 0.45f * (noise - v->lp1); v->lp2 += 0.14f * (noise - v->lp2);
+            sample = (knock * 0.48f + (v->lp1 - v->lp2) * burst * 0.85f) * atk;
+            break;
+        }
+        case SFX_PLACE: {
+            v->phase += (245.0f - 120.0f * u) * pm * dt; v->phase2 += (520.0f * pm) * dt;
+            v->lp1 += 0.30f * (noise - v->lp1);
+            sample = (fast_sin(v->phase) * expf(-u * 5.2f) * 0.62f + fast_sin(v->phase2) * expf(-u * 14.0f) * 0.24f + v->lp1 * 0.22f * expf(-u * 9.0f)) * atk;
             break;
         }
         case SFX_HURT: {
-            float freq = 220.0f * (1.0f - 0.55f * u);
-            v->phase += freq * dt;
-            sample = (sinf(v->phase * 2.0f * (float)M_PI) * 0.65f + noise * 0.25f) * env;
+            v->phase += (195.0f - 125.0f * u) * pm * dt;
+            v->lp1 += 0.50f * (noise - v->lp1);
+            sample = (fast_sin(v->phase) * expf(-u * 3.8f) * 0.72f + v->lp1 * expf(-u * 10.0f) * 0.55f) * atk;
             break;
         }
         case SFX_EAT: {
-            float burst = fmodf(u * 3.0f, 1.0f);
-            float benv = (burst < 0.6f) ? (1.0f - burst / 0.6f) : 0.0f;
-            v->lp_state = v->lp_state * 0.5f + noise * 0.5f;
-            sample = v->lp_state * benv * 0.7f;
+            int bite = (int)(u * 3.0f);
+            float bu = fmodf(u * 3.0f, 1.0f);
+            float benv = (bu < 0.65f) ? expf(-bu * 5.0f) : 0.0f;
+            v->lp1 += (0.42f + 0.08f * (float)bite) * (noise - v->lp1); v->lp2 += 0.12f * (noise - v->lp2);
+            sample = (v->lp1 - v->lp2) * benv * 0.85f * atk;
             break;
         }
         case SFX_BOW: {
-            float freq = 320.0f - 140.0f * u;
-            v->phase += freq * dt;
-            sample = sinf(v->phase * 2.0f * (float)M_PI) * 0.55f * (env * env);
+            v->phase += (270.0f - 90.0f * u) * pm * dt;
+            float str = fast_sin(v->phase) + 0.32f * fast_sin(v->phase * 2.0f) + 0.12f * fast_sin(v->phase * 3.0f);
+            v->lp1 += 0.48f * (noise - v->lp1); v->lp2 += 0.20f * (noise - v->lp2);
+            float whoosh = (v->lp1 - v->lp2) * expf(-u * 4.0f) * (u < 0.5f ? (u * 2.0f) : 1.0f);
+            sample = (str * expf(-u * 5.5f) * 0.52f + whoosh * 0.45f) * atk;
             break;
         }
         case SFX_EXPLODE: {
-            float freq = 75.0f * (1.0f - 0.6f * u);
-            v->phase += freq * dt;
-            v->lp_state = v->lp_state * 0.88f + noise * 0.12f;
-            sample = (v->lp_state * 1.4f + sinf(v->phase * 2.0f * (float)M_PI) * 0.6f) * powf(env, 1.4f);
+            v->phase += (72.0f - 50.0f * u) * pm * dt;
+            v->lp1 += (0.18f - 0.12f * u) * (noise - v->lp1); v->lp2 += 0.06f * (noise - v->lp2);
+            sample = (fast_sin(v->phase) * expf(-u * 3.2f) * 0.85f + v->lp1 * 1.10f * powf(env, 1.3f) + v->lp2 * 0.90f * env + noise * expf(-u * 22.0f) * 0.45f) * atk;
             break;
         }
         case SFX_CREEPER_HISS: {
-            float hp = noise - v->lp_state;
-            v->lp_state = v->lp_state * 0.6f + noise * 0.4f;
-            sample = hp * (0.25f + 0.75f * u) * 0.7f;
+            v->lp1 += (0.55f + 0.32f * u) * (noise - v->lp1); v->lp2 += (0.22f + 0.15f * u) * (noise - v->lp2);
+            float rise = (0.28f + 0.72f * u) * (u > 0.92f ? ((1.0f - u) / 0.08f) : 1.0f);
+            sample = (v->lp1 - v->lp2) * rise * 1.05f * atk;
             break;
         }
-        case SFX_PICKUP:
-        case SFX_UI_CONFIRM: {
-            float freq = (u < 0.5f) ? 660.0f : 990.0f;
-            v->phase += freq * dt;
-            sample = sinf(v->phase * 2.0f * (float)M_PI) * 0.35f * env;
+        case SFX_PICKUP: {
+            v->phase += ((u < 0.42f) ? 1046.5f : 1568.0f) * pm * dt;
+            sample = (fast_sin(v->phase) + 0.18f * fast_sin(v->phase * 2.0f)) * expf(-u * 4.5f) * 0.38f * atk;
             break;
         }
         case SFX_UI_MOVE: {
-            v->phase += 520.0f * dt;
-            sample = sinf(v->phase * 2.0f * (float)M_PI) * 0.25f * env;
+            v->phase += (620.0f - 220.0f * u) * pm * dt;
+            sample = fast_sin(v->phase) * expf(-u * 7.5f) * 0.24f * atk;
+            break;
+        }
+        case SFX_UI_CONFIRM: {
+            v->phase += ((u < 0.42f) ? 783.99f : 1046.50f) * pm * dt;
+            sample = (fast_sin(v->phase) + 0.20f * fast_sin(v->phase * 2.0f)) * expf(-u * 4.2f) * 0.36f * atk;
             break;
         }
         case SFX_LEVEL_UP: {
-            float freq = 523.25f + 261.6f * floorf(u * 4.0f) * 0.25f;
-            v->phase += freq * dt;
-            sample = sinf(v->phase * 2.0f * (float)M_PI) * 0.4f * env;
+            static const float notes[4] = { 523.25f, 659.25f, 783.99f, 1046.50f };
+            int idx = (int)(u * 4.0f); if (idx > 3) idx = 3;
+            float nu = fmodf(u * 4.0f, 1.0f);
+            v->phase += notes[idx] * dt;
+            float bell = fast_sin(v->phase) + 0.25f * fast_sin(v->phase * 2.0f) + 0.08f * fast_sin(v->phase * 3.0f);
+            sample = bell * expf(-nu * 2.8f) * (1.0f - 0.35f * u) * 0.46f * atk;
             break;
         }
         case SFX_SPLASH: {
-            v->lp_state = v->lp_state * 0.72f + noise * 0.28f;
-            sample = v->lp_state * env * 0.6f;
+            v->lp1 += (0.22f + 0.32f * env) * (noise - v->lp1); v->lp2 += 0.08f * (noise - v->lp2);
+            float water = (v->lp1 - v->lp2) * expf(-u * 2.6f);
+            v->phase += (320.0f + 460.0f * fmodf(u * 3.0f, 1.0f)) * pm * dt;
+            float bub = fast_sin(v->phase) * expf(-fmodf(u * 3.0f, 1.0f) * 6.0f) * env;
+            sample = (water * 0.85f + bub * 0.24f) * atk;
             break;
         }
-        default:
-            break;
+        default: break;
     }
-
-    v->elapsed += dt;
     return sample * v->volume;
 }
 
 void audio_play(SfxId sfx, float volume) {
-    if (g_snd_fd < 0 || sfx >= SFX_COUNT) return;
-    for (int i = 0; i < MAX_VOICES; i++) {
-        if (!g_voices[i].active) {
-            Voice *v = &g_voices[i];
-            memset(v, 0, sizeof(*v));
-            v->active = true;
-            v->sfx = sfx;
-            v->elapsed = 0.0f;
-            v->duration = sfx_duration(sfx);
-            v->volume = cz_clampf(volume, 0.0f, 1.5f);
-            v->rng = 0x12345678u + (uint32_t)(i * 7919u + (uint32_t)sfx * 104729u);
-            return;
-        }
+    if (g_snd_fd < 0 || sfx < 0 || sfx >= SFX_COUNT || g_master_vol <= 0.001f) return;
+    int slot = -1;
+    float oldest = -1.0f;
+    for (int i = 0; i < MAX_SFX_VOICES; i++) {
+        if (!g_voices[i].active) { slot = i; break; }
+        if (g_voices[i].elapsed > oldest) { oldest = g_voices[i].elapsed; slot = i; }
+    }
+    if (slot >= 0) {
+        SfxVoice *v = &g_voices[slot];
+        memset(v, 0, sizeof(*v));
+        v->active = true;
+        v->sfx = sfx;
+        v->duration = sfx_duration(sfx);
+        v->volume = cz_clampf(volume, 0.0f, 1.0f);
+        v->rng = xorshift32(&g_trigger_rng) ^ ((uint32_t)sfx * 7919u + (uint32_t)slot * 104729u);
+        v->pitch_mul = (sfx == SFX_LEVEL_UP || sfx == SFX_UI_CONFIRM) ? 1.0f : (0.94f + 0.12f * rand_unit(&g_trigger_rng));
     }
 }
 
@@ -554,22 +770,23 @@ static void audio_pump(void) {
         if (ioctl(g_snd_fd, SNDRV_PCM_IOCTL_PREPARE) < 0) return;
     }
 
-    /* Mix ~1 frame (384 stereo frames at 22050 Hz / ~60 Hz) */
     enum { PUMP_FRAMES = 384 };
     int16_t pcm[PUMP_FRAMES * 2];
     const float dt = 1.0f / (float)AUDIO_SAMPLE_RATE;
 
     for (int i = 0; i < PUMP_FRAMES; i++) {
-        float mix = 0.0f;
-        for (int v = 0; v < MAX_VOICES; v++) {
+        float sfx_mix = 0.0f;
+        for (int v = 0; v < MAX_SFX_VOICES; v++) {
             if (!g_voices[v].active) continue;
-            mix += synth_voice(&g_voices[v], dt);
-            if (g_voices[v].elapsed >= g_voices[v].duration) {
-                g_voices[v].active = false;
-            }
+            sfx_mix += synth_sfx_voice(&g_voices[v], dt);
+            g_voices[v].elapsed += dt;
+            if (g_voices[v].elapsed >= g_voices[v].duration) g_voices[v].active = false;
         }
-        mix = cz_clampf(mix * g_master_vol, -1.0f, 1.0f);
-        int16_t s = (int16_t)(mix * 32767.0f);
+        float mix = (sfx_mix + music_next_sample(dt)) * g_master_vol;
+        float dc_out = mix - g_dc_prev_in + 0.995f * g_dc_prev_out;
+        g_dc_prev_in = mix;
+        g_dc_prev_out = dc_out;
+        int16_t s = (int16_t)(soft_clip(dc_out) * 30000.0f);
         pcm[i * 2] = s;
         pcm[i * 2 + 1] = s;
     }

@@ -131,7 +131,8 @@ void combat_damage_mob(GameState *gs, int mob_idx, float damage, float kb_x, flo
     if (!m->hostile) {
         m->ai_state = MOB_AI_FLEE;
         m->ai_timer = 4.0f;
-        m->target_yaw = atan2f(m->x - gs->player.x, m->z - gs->player.z);
+        m->target_yaw = atan2f(-(m->x - gs->player.x), m->z - gs->player.z);
+        m->yaw = m->target_yaw;
     } else if (m->type == MOB_SPIDER) {
         m->ai_state = MOB_AI_CHASE;
     }
@@ -326,59 +327,84 @@ void projectiles_update(GameState *gs, float dt) {
 
         pr->vy -= 18.0f * dt;
 
-        const int substeps = 2;
-        float sub_dt = dt / (float)substeps;
-        for (int s = 0; s < substeps && pr->active && !pr->stuck; s++) {
-            float nx = pr->x + pr->vx * sub_dt;
-            float ny = pr->y + pr->vy * sub_dt;
-            float nz = pr->z + pr->vz * sub_dt;
+        Vec3 old_pos = {pr->x, pr->y, pr->z};
+        Vec3 disp = {pr->vx * dt, pr->vy * dt, pr->vz * dt};
+        float seg_len = vec3_len(disp);
+        if (seg_len < 1e-6f) continue;
+        Vec3 seg_dir = vec3_scale(disp, 1.0f / seg_len);
 
-            if (block_is_solid(world_get_block(w, cz_floori(nx), cz_floori(ny), cz_floori(nz)))) {
-                pr->x = nx;
-                pr->y = ny;
-                pr->z = nz;
-                pr->vx = pr->vy = pr->vz = 0.0f;
-                pr->stuck = true;
-                if (pr->life > 8.0f) pr->life = 8.0f;
-                particles_spawn_burst(gs->particles, pr->x, pr->y, pr->z, 190, 190, 190, 3);
+        /* Swept block collision along segment */
+        bool block_hit = false;
+        float t_block = seg_len;
+        int bsteps = (int)ceilf(seg_len * 5.0f);
+        if (bsteps < 1) bsteps = 1;
+        for (int s = 1; s <= bsteps; s++) {
+            float ts = seg_len * ((float)s / (float)bsteps);
+            Vec3 sp = vec3_add(old_pos, vec3_scale(seg_dir, ts));
+            if (block_is_solid(world_get_block(w, cz_floori(sp.x), cz_floori(sp.y), cz_floori(sp.z)))) {
+                block_hit = true;
+                t_block = ts;
                 break;
             }
+        }
 
-            if (pr->from_player) {
-                for (int m_idx = 0; m_idx < MAX_MOBS; m_idx++) {
-                    Mob *m = &gs->mobs[m_idx];
-                    if (!m->active) continue;
-                    float hw = m->width * 0.5f + 0.15f;
-                    if (nx >= m->x - hw && nx <= m->x + hw &&
-                        ny >= m->y - 0.1f && ny <= m->y + m->height + 0.1f &&
-                        nz >= m->z - hw && nz <= m->z + hw) {
-                        float hlen = sqrtf(pr->vx * pr->vx + pr->vz * pr->vz);
-                        if (hlen < 0.01f) hlen = 1.0f;
-                        combat_damage_mob(gs, m_idx, pr->damage,
-                                          (pr->vx / hlen) * 4.5f, 2.8f, (pr->vz / hlen) * 4.5f);
-                        pr->active = false;
-                        break;
-                    }
-                }
-            } else if (!p->dead && gs->mode == GAMEMODE_SURVIVAL) {
-                const float phw = 0.35f;
-                if (nx >= p->x - phw && nx <= p->x + phw &&
-                    ny >= p->y && ny <= p->y + 1.8f &&
-                    nz >= p->z - phw && nz <= p->z + phw) {
-                    float hlen = sqrtf(pr->vx * pr->vx + pr->vz * pr->vz);
-                    if (hlen < 0.01f) hlen = 1.0f;
-                    player_damage(gs, pr->damage,
-                                  (pr->vx / hlen) * 4.0f, 2.5f, (pr->vz / hlen) * 4.0f);
-                    pr->active = false;
-                    break;
+        float max_t = block_hit ? t_block : seg_len;
+
+        /* Swept segment-vs-AABB entity hit detection */
+        if (pr->from_player) {
+            int best_idx = -1;
+            float best_t = max_t + 1.0f;
+            for (int m_idx = 0; m_idx < MAX_MOBS; m_idx++) {
+                Mob *m = &gs->mobs[m_idx];
+                if (!m->active) continue;
+                float hw = m->width * 0.5f + 0.15f;
+                AABB mbox = {
+                    m->x - hw, m->y - 0.1f, m->z - hw,
+                    m->x + hw, m->y + m->height + 0.1f, m->z + hw
+                };
+                float t_hit = 0.0f;
+                if (ray_aabb_hit(old_pos, seg_dir, mbox, max_t, &t_hit) && t_hit < best_t) {
+                    best_t = t_hit;
+                    best_idx = m_idx;
                 }
             }
-
-            if (pr->active) {
-                pr->x = nx;
-                pr->y = ny;
-                pr->z = nz;
+            if (best_idx >= 0) {
+                float hlen = sqrtf(pr->vx * pr->vx + pr->vz * pr->vz);
+                if (hlen < 0.01f) hlen = 1.0f;
+                combat_damage_mob(gs, best_idx, pr->damage,
+                                  (pr->vx / hlen) * 4.5f, 2.8f, (pr->vz / hlen) * 4.5f);
+                pr->active = false;
+                continue;
             }
+        } else if (!p->dead && gs->mode == GAMEMODE_SURVIVAL) {
+            AABB pbox = {
+                p->x - 0.40f, p->y, p->z - 0.40f,
+                p->x + 0.40f, p->y + 1.85f, p->z + 0.40f
+            };
+            float t_hit = 0.0f;
+            if (ray_aabb_hit(old_pos, seg_dir, pbox, max_t, &t_hit)) {
+                float hlen = sqrtf(pr->vx * pr->vx + pr->vz * pr->vz);
+                if (hlen < 0.01f) hlen = 1.0f;
+                player_damage(gs, pr->damage,
+                              (pr->vx / hlen) * 4.0f, 2.5f, (pr->vz / hlen) * 4.0f);
+                pr->active = false;
+                continue;
+            }
+        }
+
+        if (block_hit) {
+            Vec3 hp = vec3_add(old_pos, vec3_scale(seg_dir, t_block));
+            pr->x = hp.x;
+            pr->y = hp.y;
+            pr->z = hp.z;
+            pr->vx = pr->vy = pr->vz = 0.0f;
+            pr->stuck = true;
+            if (pr->life > 8.0f) pr->life = 8.0f;
+            particles_spawn_burst(gs->particles, pr->x, pr->y, pr->z, 190, 190, 190, 3);
+        } else {
+            pr->x = old_pos.x + disp.x;
+            pr->y = old_pos.y + disp.y;
+            pr->z = old_pos.z + disp.z;
         }
     }
 }

@@ -46,9 +46,16 @@ static bool mob_aabb_collides(const World *w, float x, float y, float z, float h
     return false;
 }
 
+static float mob_yaw_from_dir(float dx, float dz) {
+    return atan2f(-dx, dz);
+}
+
+static float mob_fwd_x(float yaw) { return -sinf(yaw); }
+static float mob_fwd_z(float yaw) { return  cosf(yaw); }
+
 static bool mob_ahead_is_hazard(const World *w, float x, float y, float z, float yaw) {
-    float ax = x + sinf(yaw) * 0.9f;
-    float az = z + cosf(yaw) * 0.9f;
+    float ax = x + mob_fwd_x(yaw) * 0.9f;
+    float az = z + mob_fwd_z(yaw) * 0.9f;
     int32_t bx = cz_floori(ax);
     int32_t bz = cz_floori(az);
     int32_t by = cz_floori(y);
@@ -190,8 +197,8 @@ static void mob_wander_ai(GameState *gs, Mob *m, float speed, float dt) {
         if (mob_ahead_is_hazard(gs->world, m->x, m->y, m->z, m->target_yaw)) {
             m->target_yaw = wrap_angle(m->target_yaw + (float)M_PI * 0.75f);
         }
-        m->vx = sinf(m->target_yaw) * speed;
-        m->vz = cosf(m->target_yaw) * speed;
+        m->vx = mob_fwd_x(m->target_yaw) * speed;
+        m->vz = mob_fwd_z(m->target_yaw) * speed;
         if (m->ai_timer <= 0.0f) {
             m->ai_state = MOB_AI_IDLE;
             m->ai_timer = 1.5f + ai_rand_f01(m, gs) * 2.5f;
@@ -226,11 +233,11 @@ void mob_ai_tick(GameState *gs, Mob *m, int mob_idx, float dt) {
         /* Passive mobs: IDLE, WANDER, FLEE */
         if (m->ai_state == MOB_AI_FLEE) {
             m->ai_timer -= dt;
-            float flee_yaw = atan2f(-dx, -dz);
+            float flee_yaw = mob_yaw_from_dir(-dx, -dz);
             m->target_yaw = flee_yaw;
-            m->vx = sinf(flee_yaw) * 3.8f;
-            m->vz = cosf(flee_yaw) * 3.8f;
-            m->yaw = lerp_angle(m->yaw, m->target_yaw, dt * 10.0f);
+            m->yaw = lerp_angle(m->yaw, m->target_yaw, dt * 16.0f);
+            m->vx = mob_fwd_x(flee_yaw) * 3.8f;
+            m->vz = mob_fwd_z(flee_yaw) * 3.8f;
             if (m->ai_timer <= 0.0f) {
                 m->ai_state = MOB_AI_WANDER;
                 m->ai_timer = 2.0f;
@@ -243,7 +250,7 @@ void mob_ai_tick(GameState *gs, Mob *m, int mob_idx, float dt) {
         if (can_target_player && m->ai_state == MOB_AI_FUSE) {
             m->vx = 0.0f;
             m->vz = 0.0f;
-            m->target_yaw = atan2f(dx, dz);
+            m->target_yaw = mob_yaw_from_dir(dx, dz);
             m->yaw = lerp_angle(m->yaw, m->target_yaw, dt * 10.0f);
             m->pitch = atan2f(-dy, horiz_dist > 0.01f ? horiz_dist : 0.01f);
 
@@ -264,11 +271,11 @@ void mob_ai_tick(GameState *gs, Mob *m, int mob_idx, float dt) {
             }
         } else if (can_target_player && dist <= 16.0f) {
             m->ai_state = MOB_AI_CHASE;
-            m->target_yaw = atan2f(dx, dz);
+            m->target_yaw = mob_yaw_from_dir(dx, dz);
             m->yaw = lerp_angle(m->yaw, m->target_yaw, dt * 8.0f);
             m->pitch = atan2f(-dy, horiz_dist > 0.01f ? horiz_dist : 0.01f);
-            m->vx = sinf(m->target_yaw) * 2.4f;
-            m->vz = cosf(m->target_yaw) * 2.4f;
+            m->vx = mob_fwd_x(m->target_yaw) * 2.4f;
+            m->vz = mob_fwd_z(m->target_yaw) * 2.4f;
             if (dist <= 3.0f) {
                 m->ai_state = MOB_AI_FUSE;
                 m->fuse_timer = 0.0f;
@@ -281,7 +288,7 @@ void mob_ai_tick(GameState *gs, Mob *m, int mob_idx, float dt) {
     } else if (m->type == MOB_SKELETON) {
         if (can_target_player && dist <= 20.0f) {
             m->ai_state = (dist <= 15.0f) ? MOB_AI_ATTACK : MOB_AI_CHASE;
-            m->target_yaw = atan2f(dx, dz);
+            m->target_yaw = mob_yaw_from_dir(dx, dz);
             m->yaw = lerp_angle(m->yaw, m->target_yaw, dt * 8.0f);
             m->pitch = atan2f(-dy, horiz_dist > 0.01f ? horiz_dist : 0.01f);
 
@@ -290,21 +297,32 @@ void mob_ai_tick(GameState *gs, Mob *m, int mob_idx, float dt) {
             else if (dist < 5.0f) move_fwd = -2.0f;
 
             float strafe = sinf(gs->total_time * 1.7f + (float)mob_idx) * 1.8f;
-            float fwd_x = sinf(m->target_yaw);
-            float fwd_z = cosf(m->target_yaw);
+            float fwd_x = mob_fwd_x(m->target_yaw);
+            float fwd_z = mob_fwd_z(m->target_yaw);
             float right_x = fwd_z;
             float right_z = -fwd_x;
             m->vx = fwd_x * move_fwd + right_x * strafe;
             m->vz = fwd_z * move_fwd + right_z * strafe;
 
             if (dist <= 15.0f && m->attack_cooldown <= 0.0f) {
-                Vec3 origin = {m->x, m->y + 1.45f, m->z};
-                Vec3 target = {p->x, p->y + p->eye_height * 0.7f, p->z};
+                Vec3 origin = {m->x, m->y + 1.40f, m->z};
+                Vec3 target = {p->x, p->y + 1.10f, p->z};
                 if (mob_has_line_of_sight(gs->world, origin, target)) {
+                    const float arrow_speed = 22.0f;
+                    const float arrow_grav = 18.0f;
                     Vec3 aim = vec3_sub(target, origin);
-                    aim.y += dist * 0.05f; /* Compensate for arrow gravity */
+                    float hdist = sqrtf(aim.x * aim.x + aim.z * aim.z);
+                    float t = (hdist > 0.01f) ? (hdist / arrow_speed) : 0.0f;
+                    float dy_comp = aim.y + 0.5f * arrow_grav * t * t;
+                    t = sqrtf(hdist * hdist + dy_comp * dy_comp) / arrow_speed;
+                    aim.y += 0.5f * arrow_grav * t * t;
+
+                    float spread = (gs->difficulty == DIFF_HARD) ? 0.012f : 0.022f;
+                    aim.x += (ai_rand_f01(m, gs) - 0.5f) * 2.0f * spread * hdist;
+                    aim.z += sinf((m->x + gs->total_time) * 17.3f) * spread * hdist;
+
                     float dmg = (gs->difficulty == DIFF_HARD) ? 4.0f : 3.0f;
-                    combat_fire_arrow(gs, false, origin, aim, 22.0f, dmg);
+                    combat_fire_arrow(gs, false, origin, aim, arrow_speed, dmg);
                     m->attack_cooldown = 1.8f;
                 }
             }
@@ -318,21 +336,21 @@ void mob_ai_tick(GameState *gs, Mob *m, int mob_idx, float dt) {
         bool spider_hostile = (!day || sky < 12 || provoked);
 
         if (can_target_player && spider_hostile && dist <= 16.0f) {
-            m->target_yaw = atan2f(dx, dz);
+            m->target_yaw = mob_yaw_from_dir(dx, dz);
             m->yaw = lerp_angle(m->yaw, m->target_yaw, dt * 10.0f);
             m->pitch = atan2f(-dy, horiz_dist > 0.01f ? horiz_dist : 0.01f);
 
             if (dist <= 4.5f && dist > 1.8f && m->on_ground && m->attack_cooldown <= 0.0f) {
                 m->ai_state = MOB_AI_ATTACK;
-                m->vx = sinf(m->target_yaw) * 6.2f;
-                m->vz = cosf(m->target_yaw) * 6.2f;
+                m->vx = mob_fwd_x(m->target_yaw) * 6.2f;
+                m->vz = mob_fwd_z(m->target_yaw) * 6.2f;
                 m->vy = 6.2f;
                 m->on_ground = false;
                 m->attack_cooldown = 1.2f;
             } else {
                 m->ai_state = MOB_AI_CHASE;
-                m->vx = sinf(m->target_yaw) * 3.8f;
-                m->vz = cosf(m->target_yaw) * 3.8f;
+                m->vx = mob_fwd_x(m->target_yaw) * 3.8f;
+                m->vz = mob_fwd_z(m->target_yaw) * 3.8f;
             }
 
             if (dist <= 1.6f && m->attack_cooldown <= 0.0f) {
@@ -348,11 +366,11 @@ void mob_ai_tick(GameState *gs, Mob *m, int mob_idx, float dt) {
         /* MOB_ZOMBIE */
         if (can_target_player && dist <= 20.0f) {
             m->ai_state = MOB_AI_CHASE;
-            m->target_yaw = atan2f(dx, dz);
+            m->target_yaw = mob_yaw_from_dir(dx, dz);
             m->yaw = lerp_angle(m->yaw, m->target_yaw, dt * 8.0f);
             m->pitch = atan2f(-dy, horiz_dist > 0.01f ? horiz_dist : 0.01f);
-            m->vx = sinf(m->target_yaw) * 2.6f;
-            m->vz = cosf(m->target_yaw) * 2.6f;
+            m->vx = mob_fwd_x(m->target_yaw) * 2.6f;
+            m->vz = mob_fwd_z(m->target_yaw) * 2.6f;
 
             if (dist <= 1.7f && m->attack_cooldown <= 0.0f) {
                 float dmg = (gs->difficulty == DIFF_HARD) ? 4.5f : 3.0f;
