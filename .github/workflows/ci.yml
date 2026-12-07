@@ -17,6 +17,8 @@ jobs:
           sudo apt-get install -y libsdl2-dev libgles2-mesa-dev
       - name: Build host binary
         run: make -C native host
+      - name: Run invariant and property tests
+        run: make -C native test
 
   unkernel-and-web:
     runs-on: ubuntu-24.04

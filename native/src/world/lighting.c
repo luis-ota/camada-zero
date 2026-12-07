@@ -9,9 +9,29 @@ static const int32_t DIRS[6][3] = {
     { 0,  0,  1}, { 0,  0, -1}
 };
 
+static uint8_t g_op_lut[256];
+static uint8_t g_emit_lut[256];
+static bool g_lut_ready = false;
+
+static void ensure_light_lut(void) {
+    if (g_lut_ready) return;
+    blocks_init();
+    for (int i = 0; i < BLOCK_COUNT; i++) {
+        const BlockDef *d = block_get_def((BlockId)i);
+        g_op_lut[i] = d->light_opacity;
+        g_emit_lut[i] = d->light_emit;
+    }
+    for (int i = BLOCK_COUNT; i < 256; i++) {
+        g_op_lut[i] = 0;
+        g_emit_lut[i] = 0;
+    }
+    g_lut_ready = true;
+}
+
 void lighting_compute_chunk(World *w, Chunk *c) {
     (void)w;
     if (!c) return;
+    ensure_light_lut();
 
     uint16_t blk_q[LIGHT_Q_CAP];
     int blk_head = 0, blk_tail = 0;
@@ -19,36 +39,60 @@ void lighting_compute_chunk(World *w, Chunk *c) {
     uint16_t sky_q[LIGHT_Q_CAP];
     int sky_head = 0, sky_tail = 0;
 
-    /* 1. Top-down sky light & collect emissive blocks */
+    int top_y = (int)c->max_y;
+    if (top_y >= CHUNK_H) top_y = CHUNK_H - 1;
+
+    /* Fast memset for all air above max_y (sky=15, blk=0 -> 0xF0) */
+    if (top_y + 1 < CHUNK_H) {
+        memset(&c->light[(top_y + 1) << 8], 0xF0, (size_t)(CHUNK_H - 1 - top_y) << 8);
+    }
+
+    uint8_t sun_floor[CHUNK_W][CHUNK_D];
+
+    /* 1. Top-down sky light scan from max_y down to 0 */
     for (int z = 0; z < CHUNK_D; z++) {
         for (int x = 0; x < CHUNK_W; x++) {
             uint8_t sky = 15;
-            for (int y = CHUNK_H - 1; y >= 0; y--) {
+            uint8_t floor_y = 0;
+            for (int y = top_y; y >= 0; y--) {
                 int idx = chunk_idx(x, y, z);
-                const BlockDef *def = block_get_def((BlockId)c->blocks[idx]);
-                uint8_t op = def->light_opacity;
+                uint8_t blk_id = c->blocks[idx];
+                uint8_t op = g_op_lut[blk_id];
                 if (op >= 15) {
+                    if (sky == 15) floor_y = (uint8_t)(y + 1);
                     sky = 0;
                 } else if (op > 0) {
+                    if (sky == 15) floor_y = (uint8_t)(y + 1);
                     sky = (sky > op) ? (uint8_t)(sky - op) : 0;
                 }
-                uint8_t emit = def->light_emit;
+                uint8_t emit = g_emit_lut[blk_id];
                 c->light[idx] = light_pack(sky, emit);
 
                 if (emit > 1 && blk_tail < LIGHT_Q_CAP) {
                     blk_q[blk_tail++] = (uint16_t)idx;
                 }
-                if (sky > 1 && y < CHUNK_H - 1 && sky_tail < LIGHT_Q_CAP) {
-                    /* Seed sky propagation from sunlit air cells */
-                    if (def->light_opacity < 15) {
-                        sky_q[sky_tail++] = (uint16_t)idx;
-                    }
-                }
+            }
+            sun_floor[x][z] = floor_y;
+        }
+    }
+
+    /* Seed sky BFS only where a sunlit column borders a taller/darker column */
+    for (int z = 0; z < CHUNK_D; z++) {
+        for (int x = 0; x < CHUNK_W; x++) {
+            int f = sun_floor[x][z];
+            int max_nf = f;
+            if (x > 0          && sun_floor[x - 1][z] > max_nf) max_nf = sun_floor[x - 1][z];
+            if (x < CHUNK_W - 1 && sun_floor[x + 1][z] > max_nf) max_nf = sun_floor[x + 1][z];
+            if (z > 0          && sun_floor[x][z - 1] > max_nf) max_nf = sun_floor[x][z - 1];
+            if (z < CHUNK_D - 1 && sun_floor[x][z + 1] > max_nf) max_nf = sun_floor[x][z + 1];
+            if (max_nf > top_y + 1) max_nf = top_y + 1;
+            for (int y = f; y < max_nf && sky_tail < LIGHT_Q_CAP; y++) {
+                sky_q[sky_tail++] = (uint16_t)chunk_idx(x, y, z);
             }
         }
     }
 
-    /* 2. Propagate sky light horizontally/downward into overhangs & caves */
+    /* 2. Propagate sky light into overhangs & caves */
     while (sky_head < sky_tail) {
         uint16_t cur = sky_q[sky_head++];
         int x = cur & 15;
@@ -58,21 +102,18 @@ void lighting_compute_chunk(World *w, Chunk *c) {
         if (cur_sky <= 1) continue;
 
         for (int d = 0; d < 6; d++) {
-            int nx = x + DIRS[d][0];
-            int ny = y + DIRS[d][1];
-            int nz = z + DIRS[d][2];
+            int nx = x + DIRS[d][0], ny = y + DIRS[d][1], nz = z + DIRS[d][2];
             if ((uint32_t)nx >= CHUNK_W || (uint32_t)ny >= CHUNK_H || (uint32_t)nz >= CHUNK_D) continue;
 
             int nidx = chunk_idx(nx, ny, nz);
-            uint8_t op = block_get_def((BlockId)c->blocks[nidx])->light_opacity;
+            uint8_t op = g_op_lut[c->blocks[nidx]];
             if (op >= 15) continue;
 
             uint8_t atten = (op > 0) ? op : 1;
             uint8_t new_sky = (cur_sky > atten) ? (uint8_t)(cur_sky - atten) : 0;
             uint8_t old_sky = light_get_sky(c->light[nidx]);
             if (new_sky > old_sky) {
-                uint8_t blk = light_get_block(c->light[nidx]);
-                c->light[nidx] = light_pack(new_sky, blk);
+                c->light[nidx] = light_pack(new_sky, light_get_block(c->light[nidx]));
                 if (new_sky > 1 && sky_tail < LIGHT_Q_CAP) {
                     sky_q[sky_tail++] = (uint16_t)nidx;
                 }
@@ -90,21 +131,18 @@ void lighting_compute_chunk(World *w, Chunk *c) {
         if (cur_blk <= 1) continue;
 
         for (int d = 0; d < 6; d++) {
-            int nx = x + DIRS[d][0];
-            int ny = y + DIRS[d][1];
-            int nz = z + DIRS[d][2];
+            int nx = x + DIRS[d][0], ny = y + DIRS[d][1], nz = z + DIRS[d][2];
             if ((uint32_t)nx >= CHUNK_W || (uint32_t)ny >= CHUNK_H || (uint32_t)nz >= CHUNK_D) continue;
 
             int nidx = chunk_idx(nx, ny, nz);
-            uint8_t op = block_get_def((BlockId)c->blocks[nidx])->light_opacity;
+            uint8_t op = g_op_lut[c->blocks[nidx]];
             if (op >= 15) continue;
 
             uint8_t atten = (op > 0) ? op : 1;
             uint8_t new_blk = (cur_blk > atten) ? (uint8_t)(cur_blk - atten) : 0;
             uint8_t old_blk = light_get_block(c->light[nidx]);
             if (new_blk > old_blk) {
-                uint8_t sky = light_get_sky(c->light[nidx]);
-                c->light[nidx] = light_pack(sky, new_blk);
+                c->light[nidx] = light_pack(light_get_sky(c->light[nidx]), new_blk);
                 if (new_blk > 1 && blk_tail < LIGHT_Q_CAP) {
                     blk_q[blk_tail++] = (uint16_t)nidx;
                 }
@@ -122,48 +160,34 @@ typedef struct {
 
 static uint8_t get_light_cell(World *w, int32_t x, int32_t y, int32_t z, Chunk **out_c, int *out_idx) {
     if (y < 0 || y >= CHUNK_H) return 0;
-    int32_t cx = cz_div_floor(x, CHUNK_W);
-    int32_t cz = cz_div_floor(z, CHUNK_D);
-    Chunk *c = world_get_chunk(w, cx, cz);
+    Chunk *c = world_get_chunk(w, cz_div_floor(x, CHUNK_W), cz_div_floor(z, CHUNK_D));
     if (!c) return 0;
-    int lx = cz_mod_pos(x, CHUNK_W);
-    int lz = cz_mod_pos(z, CHUNK_D);
-    int idx = chunk_idx(lx, y, lz);
+    int idx = chunk_idx(cz_mod_pos(x, CHUNK_W), y, cz_mod_pos(z, CHUNK_D));
     if (out_c) *out_c = c;
     if (out_idx) *out_idx = idx;
     return c->light[idx];
 }
 
-static void mark_light_dirty(Chunk *c, int y) {
-    int s = y / SECTION_H;
-    if (s >= 0 && s < CHUNK_SECTIONS) {
-        c->section_dirty[s] = 1;
-    }
+static inline void mark_light_dirty(Chunk *c, int y) {
+    int s = y >> 4;
+    if ((uint32_t)s < CHUNK_SECTIONS) c->section_dirty[s] = 1;
 }
 
 void lighting_update_at(World *w, int32_t x, int32_t y, int32_t z) {
     if (!w || y < 0 || y >= CHUNK_H) return;
+    ensure_light_lut();
 
-    int32_t cx = cz_div_floor(x, CHUNK_W);
-    int32_t cz = cz_div_floor(z, CHUNK_D);
-    Chunk *col_c = world_get_chunk(w, cx, cz);
+    Chunk *col_c = world_get_chunk(w, cz_div_floor(x, CHUNK_W), cz_div_floor(z, CHUNK_D));
     if (!col_c) return;
 
-    int lx = cz_mod_pos(x, CHUNK_W);
-    int lz = cz_mod_pos(z, CHUNK_D);
+    int lx = cz_mod_pos(x, CHUNK_W), lz = cz_mod_pos(z, CHUNK_D);
+    LightNode sky_rem[512], sky_add[1024], blk_rem[512], blk_add[1024];
+    int s_rem_n = 0, s_add_n = 0, b_rem_n = 0, b_add_n = 0;
 
-    LightNode sky_rem[512], sky_add[1024];
-    int s_rem_n = 0, s_add_n = 0;
-
-    LightNode blk_rem[512], blk_add[1024];
-    int b_rem_n = 0, b_add_n = 0;
-
-    /* 1. Recompute column sky light */
     uint8_t sky = 15;
     for (int cy = CHUNK_H - 1; cy >= 0; cy--) {
         int idx = chunk_idx(lx, cy, lz);
-        const BlockDef *def = block_get_def((BlockId)col_c->blocks[idx]);
-        uint8_t op = def->light_opacity;
+        uint8_t op = g_op_lut[col_c->blocks[idx]];
         if (op >= 15) sky = 0;
         else if (op > 0) sky = (sky > op) ? (uint8_t)(sky - op) : 0;
 
@@ -182,11 +206,10 @@ void lighting_update_at(World *w, int32_t x, int32_t y, int32_t z) {
         }
     }
 
-    /* 2. Check block light at (x, y, z) */
     {
         int idx = chunk_idx(lx, y, lz);
-        const BlockDef *def = block_get_def((BlockId)col_c->blocks[idx]);
-        uint8_t emit = def->light_emit;
+        uint8_t blk_id = col_c->blocks[idx];
+        uint8_t emit = g_emit_lut[blk_id];
         uint8_t old_packed = col_c->light[idx];
         uint8_t cur_sky = light_get_sky(old_packed);
         uint8_t old_blk = light_get_block(old_packed);
@@ -202,30 +225,25 @@ void lighting_update_at(World *w, int32_t x, int32_t y, int32_t z) {
             mark_light_dirty(col_c, y);
         }
 
-        /* Also pull light from neighbors if block became transparent */
-        if (def->light_opacity < 15) {
+        if (g_op_lut[blk_id] < 15) {
             for (int d = 0; d < 6; d++) {
                 Chunk *nc = NULL;
                 int nidx = 0;
                 uint8_t np = get_light_cell(w, x + DIRS[d][0], y + DIRS[d][1], z + DIRS[d][2], &nc, &nidx);
                 if (!nc) continue;
-                if (light_get_sky(np) > 1 && s_add_n < 1024) {
+                if (light_get_sky(np) > 1 && s_add_n < 1024)
                     sky_add[s_add_n++] = (LightNode){x + DIRS[d][0], y + DIRS[d][1], z + DIRS[d][2], light_get_sky(np)};
-                }
-                if (light_get_block(np) > 1 && b_add_n < 1024) {
+                if (light_get_block(np) > 1 && b_add_n < 1024)
                     blk_add[b_add_n++] = (LightNode){x + DIRS[d][0], y + DIRS[d][1], z + DIRS[d][2], light_get_block(np)};
-                }
             }
         }
     }
 
-    /* 3. Sky light removal BFS */
     for (int i = 0; i < s_rem_n; i++) {
         LightNode n = sky_rem[i];
         for (int d = 0; d < 6; d++) {
             int32_t nx = n.x + DIRS[d][0], ny = n.y + DIRS[d][1], nz = n.z + DIRS[d][2];
-            Chunk *nc = NULL;
-            int nidx = 0;
+            Chunk *nc = NULL; int nidx = 0;
             uint8_t np = get_light_cell(w, nx, ny, nz, &nc, &nidx);
             if (!nc) continue;
             uint8_t nsky = light_get_sky(np);
@@ -239,37 +257,31 @@ void lighting_update_at(World *w, int32_t x, int32_t y, int32_t z) {
         }
     }
 
-    /* 4. Sky light propagation BFS */
     for (int i = 0; i < s_add_n; i++) {
         LightNode n = sky_add[i];
         if (n.val <= 1) continue;
         for (int d = 0; d < 6; d++) {
             int32_t nx = n.x + DIRS[d][0], ny = n.y + DIRS[d][1], nz = n.z + DIRS[d][2];
-            Chunk *nc = NULL;
-            int nidx = 0;
+            Chunk *nc = NULL; int nidx = 0;
             uint8_t np = get_light_cell(w, nx, ny, nz, &nc, &nidx);
             if (!nc) continue;
-            uint8_t op = block_get_def((BlockId)nc->blocks[nidx])->light_opacity;
+            uint8_t op = g_op_lut[nc->blocks[nidx]];
             if (op >= 15) continue;
             uint8_t atten = (op > 0) ? op : 1;
             uint8_t new_sky = (n.val > atten) ? (uint8_t)(n.val - atten) : 0;
             if (new_sky > light_get_sky(np)) {
                 nc->light[nidx] = light_pack(new_sky, light_get_block(np));
                 mark_light_dirty(nc, ny);
-                if (new_sky > 1 && s_add_n < 1024) {
-                    sky_add[s_add_n++] = (LightNode){nx, ny, nz, new_sky};
-                }
+                if (new_sky > 1 && s_add_n < 1024) sky_add[s_add_n++] = (LightNode){nx, ny, nz, new_sky};
             }
         }
     }
 
-    /* 5. Block light removal BFS */
     for (int i = 0; i < b_rem_n; i++) {
         LightNode n = blk_rem[i];
         for (int d = 0; d < 6; d++) {
             int32_t nx = n.x + DIRS[d][0], ny = n.y + DIRS[d][1], nz = n.z + DIRS[d][2];
-            Chunk *nc = NULL;
-            int nidx = 0;
+            Chunk *nc = NULL; int nidx = 0;
             uint8_t np = get_light_cell(w, nx, ny, nz, &nc, &nidx);
             if (!nc) continue;
             uint8_t nblk = light_get_block(np);
@@ -283,26 +295,22 @@ void lighting_update_at(World *w, int32_t x, int32_t y, int32_t z) {
         }
     }
 
-    /* 6. Block light propagation BFS */
     for (int i = 0; i < b_add_n; i++) {
         LightNode n = blk_add[i];
         if (n.val <= 1) continue;
         for (int d = 0; d < 6; d++) {
             int32_t nx = n.x + DIRS[d][0], ny = n.y + DIRS[d][1], nz = n.z + DIRS[d][2];
-            Chunk *nc = NULL;
-            int nidx = 0;
+            Chunk *nc = NULL; int nidx = 0;
             uint8_t np = get_light_cell(w, nx, ny, nz, &nc, &nidx);
             if (!nc) continue;
-            uint8_t op = block_get_def((BlockId)nc->blocks[nidx])->light_opacity;
+            uint8_t op = g_op_lut[nc->blocks[nidx]];
             if (op >= 15) continue;
             uint8_t atten = (op > 0) ? op : 1;
             uint8_t new_blk = (n.val > atten) ? (uint8_t)(n.val - atten) : 0;
             if (new_blk > light_get_block(np)) {
                 nc->light[nidx] = light_pack(light_get_sky(np), new_blk);
                 mark_light_dirty(nc, ny);
-                if (new_blk > 1 && b_add_n < 1024) {
-                    blk_add[b_add_n++] = (LightNode){nx, ny, nz, new_blk};
-                }
+                if (new_blk > 1 && b_add_n < 1024) blk_add[b_add_n++] = (LightNode){nx, ny, nz, new_blk};
             }
         }
     }

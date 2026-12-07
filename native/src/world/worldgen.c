@@ -3,51 +3,32 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* Fast deterministic integer hash */
 static inline uint32_t hash3(uint32_t seed, int32_t x, int32_t y, int32_t z) {
-    uint32_t h = seed;
-    h ^= (uint32_t)x * 374761393u;
-    h ^= (uint32_t)y * 668265263u;
-    h ^= (uint32_t)z * 2147483647u;
+    uint32_t h = seed ^ ((uint32_t)x * 374761393u) ^ ((uint32_t)y * 668265263u) ^ ((uint32_t)z * 2147483647u);
     h = (h ^ (h >> 13)) * 1274126177u;
     return h ^ (h >> 16);
 }
 
 static inline float hash_f2(uint32_t seed, int32_t x, int32_t z) {
-    uint32_t h = hash3(seed, x, 0, z);
-    return (float)(h & 0xFFFFu) * (1.0f / 65535.0f);
+    return (float)(hash3(seed, x, 0, z) & 0xFFFFu) * (1.0f / 65535.0f);
 }
 
 static inline float hash_f3(uint32_t seed, int32_t x, int32_t y, int32_t z) {
-    uint32_t h = hash3(seed, x, y, z);
-    return (float)(h & 0xFFFFu) * (1.0f / 65535.0f);
+    return (float)(hash3(seed, x, y, z) & 0xFFFFu) * (1.0f / 65535.0f);
 }
 
-static inline float smoothstep(float t) {
-    return t * t * (3.0f - 2.0f * t);
-}
+static inline float smoothstep(float t) { return t * t * (3.0f - 2.0f * t); }
 
 static float value_noise2d(uint32_t seed, float x, float z) {
-    int32_t ix = cz_floori(x);
-    int32_t iz = cz_floori(z);
-    float fx = smoothstep(x - (float)ix);
-    float fz = smoothstep(z - (float)iz);
-
-    float v00 = hash_f2(seed, ix, iz);
-    float v10 = hash_f2(seed, ix + 1, iz);
-    float v01 = hash_f2(seed, ix, iz + 1);
-    float v11 = hash_f2(seed, ix + 1, iz + 1);
-
-    float a = cz_lerpf(v00, v10, fx);
-    float b = cz_lerpf(v01, v11, fx);
-    return cz_lerpf(a, b, fz) * 2.0f - 1.0f;
+    int32_t ix = cz_floori(x), iz = cz_floori(z);
+    float fx = smoothstep(x - (float)ix), fz = smoothstep(z - (float)iz);
+    float v00 = hash_f2(seed, ix, iz), v10 = hash_f2(seed, ix + 1, iz);
+    float v01 = hash_f2(seed, ix, iz + 1), v11 = hash_f2(seed, ix + 1, iz + 1);
+    return cz_lerpf(cz_lerpf(v00, v10, fx), cz_lerpf(v01, v11, fx), fz) * 2.0f - 1.0f;
 }
 
 static float fbm2d(uint32_t seed, float x, float z, int octaves) {
-    float sum = 0.0f;
-    float amp = 0.5f;
-    float freq = 1.0f;
-    float norm = 0.0f;
+    float sum = 0.0f, amp = 0.5f, freq = 1.0f, norm = 0.0f;
     for (int i = 0; i < octaves; i++) {
         sum += amp * value_noise2d(seed + (uint32_t)i * 1013u, x * freq, z * freq);
         norm += amp;
@@ -57,46 +38,17 @@ static float fbm2d(uint32_t seed, float x, float z, int octaves) {
     return sum / norm;
 }
 
-static float value_noise3d(uint32_t seed, float x, float y, float z) {
-    int32_t ix = cz_floori(x);
-    int32_t iy = cz_floori(y);
-    int32_t iz = cz_floori(z);
-    float fx = smoothstep(x - (float)ix);
-    float fy = smoothstep(y - (float)iy);
-    float fz = smoothstep(z - (float)iz);
-
-    float c000 = hash_f3(seed, ix, iy, iz);
-    float c100 = hash_f3(seed, ix + 1, iy, iz);
-    float c010 = hash_f3(seed, ix, iy + 1, iz);
-    float c110 = hash_f3(seed, ix + 1, iy + 1, iz);
-    float c001 = hash_f3(seed, ix, iy, iz + 1);
-    float c101 = hash_f3(seed, ix + 1, iy, iz + 1);
-    float c011 = hash_f3(seed, ix, iy + 1, iz + 1);
-    float c111 = hash_f3(seed, ix + 1, iy + 1, iz + 1);
-
-    float x00 = cz_lerpf(c000, c100, fx);
-    float x10 = cz_lerpf(c010, c110, fx);
-    float x01 = cz_lerpf(c001, c101, fx);
-    float x11 = cz_lerpf(c011, c111, fx);
-
-    float y0 = cz_lerpf(x00, x10, fy);
-    float y1 = cz_lerpf(x01, x11, fy);
-    return cz_lerpf(y0, y1, fz) * 2.0f - 1.0f;
+static inline float value_noise3d(uint32_t seed, float x, float y, float z) {
+    int32_t ix = cz_floori(x), iy = cz_floori(y), iz = cz_floori(z);
+    float fx = smoothstep(x - (float)ix), fy = smoothstep(y - (float)iy), fz = smoothstep(z - (float)iz);
+    float x00 = cz_lerpf(hash_f3(seed, ix, iy, iz),     hash_f3(seed, ix + 1, iy, iz), fx);
+    float x10 = cz_lerpf(hash_f3(seed, ix, iy + 1, iz), hash_f3(seed, ix + 1, iy + 1, iz), fx);
+    float x01 = cz_lerpf(hash_f3(seed, ix, iy, iz + 1), hash_f3(seed, ix + 1, iy, iz + 1), fx);
+    float x11 = cz_lerpf(hash_f3(seed, ix, iy + 1, iz + 1), hash_f3(seed, ix + 1, iy + 1, iz + 1), fx);
+    return cz_lerpf(cz_lerpf(x00, x10, fy), cz_lerpf(x01, x11, fy), fz) * 2.0f - 1.0f;
 }
 
-static void sample_climate(uint32_t seed, int32_t x, int32_t z,
-                           float *out_cont, float *out_temp, float *out_moist) {
-    float wx = (float)x;
-    float wz = (float)z;
-    *out_cont  = fbm2d(seed ^ 0x1A2B3C4Du, wx * 0.0035f, wz * 0.0035f, 3);
-    *out_temp  = fbm2d(seed ^ 0x5E6F7A8Bu, wx * 0.0040f, wz * 0.0040f, 2);
-    *out_moist = fbm2d(seed ^ 0x9C0D1E2Fu, wx * 0.0040f, wz * 0.0040f, 2);
-}
-
-BiomeId worldgen_sample_biome(uint32_t seed, int32_t x, int32_t z) {
-    float cont, temp, moist;
-    sample_climate(seed, x, z, &cont, &temp, &moist);
-
+static inline BiomeId classify_biome(float cont, float temp, float moist) {
     if (cont < -0.22f) return BIOME_OCEAN;
     if (cont > 0.32f)  return BIOME_MOUNTAINS;
     if (temp < -0.22f) return BIOME_TAIGA;
@@ -106,33 +58,56 @@ BiomeId worldgen_sample_biome(uint32_t seed, int32_t x, int32_t z) {
     return BIOME_PLAINS;
 }
 
-static int sample_height(uint32_t seed, int32_t wx, int32_t wz, BiomeId *out_biome) {
-    float cont, temp, moist;
-    sample_climate(seed, wx, wz, &cont, &temp, &moist);
+BiomeId worldgen_sample_biome(uint32_t seed, int32_t x, int32_t z) {
+    float wx = (float)x, wz = (float)z;
+    float cont  = fbm2d(seed ^ 0x1A2B3C4Du, wx * 0.0035f, wz * 0.0035f, 3);
+    float temp  = fbm2d(seed ^ 0x5E6F7A8Bu, wx * 0.0040f, wz * 0.0040f, 2);
+    float moist = fbm2d(seed ^ 0x9C0D1E2Fu, wx * 0.0040f, wz * 0.0040f, 2);
+    return classify_biome(cont, temp, moist);
+}
 
-    BiomeId b = BIOME_PLAINS;
-    if (cont < -0.22f) b = BIOME_OCEAN;
-    else if (cont > 0.32f) b = BIOME_MOUNTAINS;
-    else if (temp < -0.22f) b = BIOME_TAIGA;
-    else if (temp > 0.22f && moist < -0.05f) b = BIOME_DESERT;
-    else if (moist > 0.28f && cont < 0.08f) b = BIOME_SWAMP;
-    else if (moist > 0.04f) b = BIOME_FOREST;
+static int sample_height(uint32_t seed, int32_t wx, int32_t wz, BiomeId *out_biome) {
+    /* Snap to 4-block coarse lattice so sample_height matches worldgen_generate_chunk bit-for-bit */
+    int32_t gx0 = cz_div_floor(wx, 4) * 4;
+    int32_t gz0 = cz_div_floor(wz, 4) * 4;
+    float fx = (float)(wx - gx0) * 0.25f;
+    float fz = (float)(wz - gz0) * 0.25f;
+
+    float cont = cz_lerpf(
+        cz_lerpf(fbm2d(seed ^ 0x1A2B3C4Du, (float)gx0 * 0.0035f, (float)gz0 * 0.0035f, 3),
+                 fbm2d(seed ^ 0x1A2B3C4Du, (float)(gx0 + 4) * 0.0035f, (float)gz0 * 0.0035f, 3), fx),
+        cz_lerpf(fbm2d(seed ^ 0x1A2B3C4Du, (float)gx0 * 0.0035f, (float)(gz0 + 4) * 0.0035f, 3),
+                 fbm2d(seed ^ 0x1A2B3C4Du, (float)(gx0 + 4) * 0.0035f, (float)(gz0 + 4) * 0.0035f, 3), fx), fz);
+    float temp = cz_lerpf(
+        cz_lerpf(fbm2d(seed ^ 0x5E6F7A8Bu, (float)gx0 * 0.0040f, (float)gz0 * 0.0040f, 2),
+                 fbm2d(seed ^ 0x5E6F7A8Bu, (float)(gx0 + 4) * 0.0040f, (float)gz0 * 0.0040f, 2), fx),
+        cz_lerpf(fbm2d(seed ^ 0x5E6F7A8Bu, (float)gx0 * 0.0040f, (float)(gz0 + 4) * 0.0040f, 2),
+                 fbm2d(seed ^ 0x5E6F7A8Bu, (float)(gx0 + 4) * 0.0040f, (float)(gz0 + 4) * 0.0040f, 2), fx), fz);
+    float moist = cz_lerpf(
+        cz_lerpf(fbm2d(seed ^ 0x9C0D1E2Fu, (float)gx0 * 0.0040f, (float)gz0 * 0.0040f, 2),
+                 fbm2d(seed ^ 0x9C0D1E2Fu, (float)(gx0 + 4) * 0.0040f, (float)gz0 * 0.0040f, 2), fx),
+        cz_lerpf(fbm2d(seed ^ 0x9C0D1E2Fu, (float)gx0 * 0.0040f, (float)(gz0 + 4) * 0.0040f, 2),
+                 fbm2d(seed ^ 0x9C0D1E2Fu, (float)(gx0 + 4) * 0.0040f, (float)(gz0 + 4) * 0.0040f, 2), fx), fz);
+    float hills = cz_lerpf(
+        cz_lerpf(fbm2d(seed ^ 0x778899AAu, (float)gx0 * 0.0070f, (float)gz0 * 0.0070f, 2),
+                 fbm2d(seed ^ 0x778899AAu, (float)(gx0 + 4) * 0.0070f, (float)gz0 * 0.0070f, 2), fx),
+        cz_lerpf(fbm2d(seed ^ 0x778899AAu, (float)gx0 * 0.0070f, (float)(gz0 + 4) * 0.0070f, 2),
+                 fbm2d(seed ^ 0x778899AAu, (float)(gx0 + 4) * 0.0070f, (float)(gz0 + 4) * 0.0070f, 2), fx), fz);
+
+    BiomeId b = classify_biome(cont, temp, moist);
     if (out_biome) *out_biome = b;
 
-    float detail = fbm2d(seed ^ 0x33445566u, (float)wx * 0.015f, (float)wz * 0.015f, 3);
-    float hills  = fbm2d(seed ^ 0x778899AAu, (float)wx * 0.007f, (float)wz * 0.007f, 2);
+    float detail = fbm2d(seed ^ 0x33445566u, (float)wx * 0.015f, (float)wz * 0.015f, 2);
 
-    /* Base terrain height driven continuously by continentalness */
     float base = 52.0f + cont * 24.0f;
     float amp = 6.0f;
-
     if (cont > 0.20f) {
-        float m = (cont - 0.20f) / 0.50f;
+        float m = (cont - 0.20f) * 2.0f;
         if (m > 1.0f) m = 1.0f;
         amp += m * 28.0f;
         base += m * 14.0f;
     } else if (cont < -0.15f) {
-        float o = (-0.15f - cont) / 0.45f;
+        float o = (-0.15f - cont) * 2.2222f;
         if (o > 1.0f) o = 1.0f;
         base -= o * 14.0f;
         amp = 4.0f;
@@ -160,10 +135,9 @@ static inline BlockId get_blk(const Chunk *c, int x, int y, int z) {
     return BLOCK_AIR;
 }
 
-static void place_oak_tree(Chunk *c, int x, int y, int z, uint32_t h, bool birch) {
+static void place_oak_tree(Chunk *c, int x, int y, int z, uint32_t h, bool birch, uint8_t *max_y) {
     int height = 4 + (int)(h % 3);
     if (y + height + 2 >= CHUNK_H) return;
-
     BlockId log = birch ? BLOCK_BIRCH_LOG : BLOCK_OAK_LOG;
     BlockId leaves = birch ? BLOCK_BIRCH_LEAVES : BLOCK_OAK_LEAVES;
 
@@ -172,31 +146,23 @@ static void place_oak_tree(Chunk *c, int x, int y, int z, uint32_t h, bool birch
         for (int dx = -rad; dx <= rad; dx++) {
             for (int dz = -rad; dz <= rad; dz++) {
                 if (dx == 0 && dz == 0 && dy < height) continue;
-                if (rad == 2 && (dx == -2 || dx == 2) && (dz == -2 || dz == 2)) {
-                    if (((dx + dz + dy) & 1) == 0) continue;
-                }
+                if (rad == 2 && (dx == -2 || dx == 2) && (dz == -2 || dz == 2) && (((dx + dz + dy) & 1) == 0)) continue;
                 if (get_blk(c, x + dx, y + dy, z + dz) == BLOCK_AIR) {
                     set_blk(c, x + dx, y + dy, z + dz, leaves);
                 }
             }
         }
     }
-    for (int dy = 0; dy < height; dy++) {
-        set_blk(c, x, y + dy, z, log);
-    }
+    for (int dy = 0; dy < height; dy++) set_blk(c, x, y + dy, z, log);
+    if ((uint8_t)(y + height + 1) > *max_y) *max_y = (uint8_t)(y + height + 1);
 }
 
-static void place_spruce_tree(Chunk *c, int x, int y, int z, uint32_t h) {
+static void place_spruce_tree(Chunk *c, int x, int y, int z, uint32_t h, uint8_t *max_y) {
     int height = 6 + (int)(h % 3);
     if (y + height + 2 >= CHUNK_H) return;
 
     for (int dy = 2; dy <= height + 1; dy++) {
-        int rad = 0;
-        if (dy == height + 1) rad = 0;
-        else if (dy == height) rad = 1;
-        else if (dy >= height - 2) rad = 2;
-        else if (dy >= 3) rad = ((dy & 1) == 0) ? 2 : 1;
-
+        int rad = (dy == height + 1) ? 0 : (dy == height ? 1 : (dy >= height - 2 ? 2 : (((dy & 1) == 0) ? 2 : 1)));
         for (int dx = -rad; dx <= rad; dx++) {
             for (int dz = -rad; dz <= rad; dz++) {
                 if (rad == 2 && (dx == -2 || dx == 2) && (dz == -2 || dz == 2)) continue;
@@ -206,9 +172,8 @@ static void place_spruce_tree(Chunk *c, int x, int y, int z, uint32_t h) {
             }
         }
     }
-    for (int dy = 0; dy < height; dy++) {
-        set_blk(c, x, y + dy, z, BLOCK_SPRUCE_LOG);
-    }
+    for (int dy = 0; dy < height; dy++) set_blk(c, x, y + dy, z, BLOCK_SPRUCE_LOG);
+    if ((uint8_t)(y + height + 1) > *max_y) *max_y = (uint8_t)(y + height + 1);
 }
 
 static void place_ore_vein(Chunk *c, uint32_t seed, int x, int y, int z, BlockId ore, int size) {
@@ -217,8 +182,9 @@ static void place_ore_vein(Chunk *c, uint32_t seed, int x, int y, int z, BlockId
         int ox = x + (int)(r % 3) - 1;
         int oy = y + (int)((r >> 4) % 3) - 1;
         int oz = z + (int)((r >> 8) % 3) - 1;
-        if (get_blk(c, ox, oy, oz) == BLOCK_STONE) {
-            set_blk(c, ox, oy, oz, ore);
+        if ((uint32_t)ox < CHUNK_W && (uint32_t)oy < CHUNK_H && (uint32_t)oz < CHUNK_D) {
+            int idx = chunk_idx(ox, oy, oz);
+            if (c->blocks[idx] == BLOCK_STONE) c->blocks[idx] = (uint8_t)ore;
         }
     }
 }
@@ -227,7 +193,6 @@ void worldgen_generate_chunk(World *w, Chunk *c) {
     if (!w || !c) return;
     uint32_t seed = w->seed;
 
-    memset(c->blocks, 0, sizeof(c->blocks));
     memset(c->meta, 0, sizeof(c->meta));
     memset(c->light, 0, sizeof(c->light));
 
@@ -236,31 +201,88 @@ void worldgen_generate_chunk(World *w, Chunk *c) {
 
     int surf_y[CHUNK_W][CHUNK_D];
     BiomeId col_biome[CHUNK_W][CHUNK_D];
+    int min_h = CHUNK_H - 1;
+    int max_h = 0;
 
-    /* 1. Heightmap, Biomes, Strata, Water */
+    /* 1. Compute 2D heightmap and biomes (coarse 5x5 grid for low-freq climate/hills) */
+    float g_cont[5][5], g_temp[5][5], g_moist[5][5], g_hills[5][5];
+    for (int gz = 0; gz < 5; gz++) {
+        float fz = (float)(base_wz + (gz << 2));
+        for (int gx = 0; gx < 5; gx++) {
+            float fx = (float)(base_wx + (gx << 2));
+            g_cont[gx][gz]  = fbm2d(seed ^ 0x1A2B3C4Du, fx * 0.0035f, fz * 0.0035f, 3);
+            g_temp[gx][gz]  = fbm2d(seed ^ 0x5E6F7A8Bu, fx * 0.0040f, fz * 0.0040f, 2);
+            g_moist[gx][gz] = fbm2d(seed ^ 0x9C0D1E2Fu, fx * 0.0040f, fz * 0.0040f, 2);
+            g_hills[gx][gz] = fbm2d(seed ^ 0x778899AAu, fx * 0.0070f, fz * 0.0070f, 2);
+        }
+    }
+
+    for (int z = 0; z < CHUNK_D; z++) {
+        int gz = z >> 2;
+        float fz = (float)(z & 3) * 0.25f;
+        float wz_f = (float)(base_wz + z);
+        for (int x = 0; x < CHUNK_W; x++) {
+            int gx = x >> 2;
+            float fx = (float)(x & 3) * 0.25f;
+            float wx_f = (float)(base_wx + x);
+
+            float cont  = cz_lerpf(cz_lerpf(g_cont[gx][gz],  g_cont[gx+1][gz],  fx), cz_lerpf(g_cont[gx][gz+1],  g_cont[gx+1][gz+1],  fx), fz);
+            float temp  = cz_lerpf(cz_lerpf(g_temp[gx][gz],  g_temp[gx+1][gz],  fx), cz_lerpf(g_temp[gx][gz+1],  g_temp[gx+1][gz+1],  fx), fz);
+            float moist = cz_lerpf(cz_lerpf(g_moist[gx][gz], g_moist[gx+1][gz], fx), cz_lerpf(g_moist[gx][gz+1], g_moist[gx+1][gz+1], fx), fz);
+            float hills = cz_lerpf(cz_lerpf(g_hills[gx][gz], g_hills[gx+1][gz], fx), cz_lerpf(g_hills[gx][gz+1], g_hills[gx+1][gz+1], fx), fz);
+            float detail = fbm2d(seed ^ 0x33445566u, wx_f * 0.015f, wz_f * 0.015f, 2);
+
+            BiomeId b = classify_biome(cont, temp, moist);
+            float base = 52.0f + cont * 24.0f, amp = 6.0f;
+            if (cont > 0.20f) {
+                float m = (cont - 0.20f) * 2.0f; if (m > 1.0f) m = 1.0f;
+                amp += m * 28.0f; base += m * 14.0f;
+            } else if (cont < -0.15f) {
+                float o = (-0.15f - cont) * 2.2222f; if (o > 1.0f) o = 1.0f;
+                base -= o * 14.0f; amp = 4.0f;
+            } else if (b == BIOME_SWAMP) {
+                base = 48.0f + cont * 4.0f; amp = 2.5f;
+            } else if (b == BIOME_PLAINS || b == BIOME_DESERT) {
+                amp = 4.5f;
+            }
+            int h = cz_clampi((int)(base + detail * amp + hills * (amp * 0.6f)), 8, CHUNK_H - 16);
+
+            surf_y[x][z] = h;
+            col_biome[x][z] = b;
+            c->biomes[z * CHUNK_W + x] = (uint8_t)b;
+            if (h < min_h) min_h = h;
+            if (h > max_h) max_h = h;
+        }
+    }
+
+    int top_fill = (max_h > SEA_LEVEL) ? max_h : SEA_LEVEL;
+    uint8_t max_y = (uint8_t)top_fill;
+
+    /* Fast horizontal slice fills */
+    memset(&c->blocks[0], BLOCK_BEDROCK, 256);
+    int stone_solid_top = (min_h >= 7) ? (min_h - 4) : 2;
+    for (int y = 3; y <= stone_solid_top; y++) {
+        memset(&c->blocks[y << 8], BLOCK_STONE, 256);
+    }
+    if (top_fill + 1 < CHUNK_H) {
+        memset(&c->blocks[(top_fill + 1) << 8], BLOCK_AIR, (size_t)(CHUNK_H - 1 - top_fill) << 8);
+    }
+
+    /* Fill strata & water per column only in the transition band */
     for (int z = 0; z < CHUNK_D; z++) {
         for (int x = 0; x < CHUNK_W; x++) {
             int32_t wx = base_wx + x;
             int32_t wz = base_wz + z;
-            BiomeId b = BIOME_PLAINS;
-            int h = sample_height(seed, wx, wz, &b);
-            surf_y[x][z] = h;
-            col_biome[x][z] = b;
-            c->biomes[z * CHUNK_W + x] = (uint8_t)b;
+            int h = surf_y[x][z];
+            BiomeId b = col_biome[x][z];
 
-            /* Bedrock at Y=0..2 */
-            set_blk(c, x, 0, z, BLOCK_BEDROCK);
-            if ((hash3(seed, wx, 1, wz) & 3u) != 0) set_blk(c, x, 1, z, BLOCK_BEDROCK);
-            else set_blk(c, x, 1, z, BLOCK_STONE);
-            if ((hash3(seed, wx, 2, wz) & 3u) == 0) set_blk(c, x, 2, z, BLOCK_BEDROCK);
-            else set_blk(c, x, 2, z, BLOCK_STONE);
+            c->blocks[chunk_idx(x, 1, z)] = (uint8_t)(((hash3(seed, wx, 1, wz) & 3u) != 0) ? BLOCK_BEDROCK : BLOCK_STONE);
+            c->blocks[chunk_idx(x, 2, z)] = (uint8_t)(((hash3(seed, wx, 2, wz) & 3u) == 0) ? BLOCK_BEDROCK : BLOCK_STONE);
 
-            /* Stone up to h - 4 */
-            for (int y = 3; y <= h - 4; y++) {
-                set_blk(c, x, y, z, BLOCK_STONE);
+            for (int y = stone_solid_top + 1; y <= h - 4; y++) {
+                c->blocks[chunk_idx(x, y, z)] = BLOCK_STONE;
             }
 
-            /* Subsurface & surface */
             BlockId top = BLOCK_GRASS;
             BlockId sub = BLOCK_DIRT;
             if (b == BIOME_DESERT) {
@@ -276,48 +298,78 @@ void worldgen_generate_chunk(World *w, Chunk *c) {
 
             for (int y = h - 3; y < h; y++) {
                 if (y >= 3) {
-                    set_blk(c, x, y, z, (b == BIOME_DESERT && y == h - 3) ? BLOCK_SANDSTONE : sub);
+                    c->blocks[chunk_idx(x, y, z)] = (uint8_t)((b == BIOME_DESERT && y == h - 3) ? BLOCK_SANDSTONE : sub);
                 }
             }
-            set_blk(c, x, h, z, top);
+            c->blocks[chunk_idx(x, h, z)] = (uint8_t)top;
 
-            /* Water up to SEA_LEVEL */
             if (h < SEA_LEVEL) {
                 for (int y = h + 1; y <= SEA_LEVEL; y++) {
-                    if (b == BIOME_TAIGA && y == SEA_LEVEL) {
-                        set_blk(c, x, y, z, BLOCK_ICE);
-                    } else {
-                        set_blk(c, x, y, z, BLOCK_WATER);
-                    }
+                    c->blocks[chunk_idx(x, y, z)] = (uint8_t)((b == BIOME_TAIGA && y == SEA_LEVEL) ? BLOCK_ICE : BLOCK_WATER);
+                }
+                for (int y = SEA_LEVEL + 1; y <= top_fill; y++) {
+                    c->blocks[chunk_idx(x, y, z)] = BLOCK_AIR;
+                }
+            } else {
+                for (int y = h + 1; y <= top_fill; y++) {
+                    c->blocks[chunk_idx(x, y, z)] = BLOCK_AIR;
                 }
             }
         }
     }
 
-    /* 2. 3D Caves & Ravines + Deep Lava Pools */
-    for (int z = 0; z < CHUNK_D; z++) {
-        for (int x = 0; x < CHUNK_W; x++) {
-            int32_t wx = base_wx + x;
-            int32_t wz = base_wz + z;
-            int h = surf_y[x][z];
-            int max_carve_y = (h < SEA_LEVEL) ? (h - 3) : h;
+    /* 2. Fast 4x4x4 lattice-interpolated 3D Caves & Ravines (never evaluated above surface!) */
+    int max_cave_y = (max_h < SEA_LEVEL) ? max_h : max_h - 1;
+    if (max_cave_y > 3) {
+        int gy_max = (max_cave_y >> 2) + 2;
+        if (gy_max > 32) gy_max = 32;
+        float n1_grid[5][33][5];
+        float n2_grid[5][33][5];
 
-            float ravine = value_noise2d(seed ^ 0xCAFEBABEu, (float)wx * 0.012f, (float)wz * 0.012f);
-            bool in_ravine = fabsf(ravine) < 0.022f && h >= SEA_LEVEL;
-
-            for (int y = 3; y <= max_carve_y; y++) {
-                bool carve = false;
-                if (in_ravine && y >= 18) {
-                    carve = true;
-                } else if (y < h - 1) {
-                    float n1 = value_noise3d(seed ^ 0x11112222u, (float)wx * 0.045f, (float)y * 0.065f, (float)wz * 0.045f);
-                    float n2 = value_noise3d(seed ^ 0x33334444u, (float)wx * 0.045f, (float)y * 0.065f, (float)wz * 0.045f);
-                    if (n1 * n1 + n2 * n2 < 0.014f) {
-                        carve = true;
-                    }
+        for (int gz = 0; gz < 5; gz++) {
+            float wz = (float)(base_wz + (gz << 2));
+            for (int gx = 0; gx < 5; gx++) {
+                float wx = (float)(base_wx + (gx << 2));
+                for (int gy = 0; gy < gy_max; gy++) {
+                    float wy = (float)(gy << 2);
+                    n1_grid[gx][gy][gz] = value_noise3d(seed ^ 0x11112222u, wx * 0.045f, wy * 0.065f, wz * 0.045f);
+                    n2_grid[gx][gy][gz] = value_noise3d(seed ^ 0x33334444u, wx * 0.045f, wy * 0.065f, wz * 0.045f);
                 }
-                if (carve) {
-                    set_blk(c, x, y, z, (y <= 10) ? BLOCK_LAVA : BLOCK_AIR);
+            }
+        }
+
+        for (int z = 0; z < CHUNK_D; z++) {
+            int gz = z >> 2;
+            float fz = (float)(z & 3) * 0.25f;
+            for (int x = 0; x < CHUNK_W; x++) {
+                int gx = x >> 2;
+                float fx = (float)(x & 3) * 0.25f;
+                int h = surf_y[x][z];
+                int col_max_y = (h < SEA_LEVEL) ? (h - 3) : (h - 1);
+                float ravine = value_noise2d(seed ^ 0xCAFEBABEu, (float)(base_wx + x) * 0.012f, (float)(base_wz + z) * 0.012f);
+                bool in_ravine = fabsf(ravine) < 0.022f && h >= SEA_LEVEL;
+
+                for (int y = 3; y <= col_max_y; y++) {
+                    if (in_ravine && y >= 18) {
+                        c->blocks[chunk_idx(x, y, z)] = BLOCK_AIR;
+                        continue;
+                    }
+                    int gy = y >> 2;
+                    float fy = (float)(y & 3) * 0.25f;
+                    float n1 = cz_lerpf(
+                        cz_lerpf(cz_lerpf(n1_grid[gx][gy][gz],     n1_grid[gx+1][gy][gz], fx),
+                                 cz_lerpf(n1_grid[gx][gy+1][gz],   n1_grid[gx+1][gy+1][gz], fx), fy),
+                        cz_lerpf(cz_lerpf(n1_grid[gx][gy][gz+1],   n1_grid[gx+1][gy][gz+1], fx),
+                                 cz_lerpf(n1_grid[gx][gy+1][gz+1], n1_grid[gx+1][gy+1][gz+1], fx), fy), fz);
+                    float n2 = cz_lerpf(
+                        cz_lerpf(cz_lerpf(n2_grid[gx][gy][gz],     n2_grid[gx+1][gy][gz], fx),
+                                 cz_lerpf(n2_grid[gx][gy+1][gz],   n2_grid[gx+1][gy+1][gz], fx), fy),
+                        cz_lerpf(cz_lerpf(n2_grid[gx][gy][gz+1],   n2_grid[gx+1][gy][gz+1], fx),
+                                 cz_lerpf(n2_grid[gx][gy+1][gz+1], n2_grid[gx+1][gy+1][gz+1], fx), fy), fz);
+
+                    if (n1 * n1 + n2 * n2 < 0.014f) {
+                        c->blocks[chunk_idx(x, y, z)] = (y <= 10) ? BLOCK_LAVA : BLOCK_AIR;
+                    }
                 }
             }
         }
@@ -326,120 +378,92 @@ void worldgen_generate_chunk(World *w, Chunk *c) {
     /* 3. Ores */
     for (int i = 0; i < 14; i++) {
         uint32_t r = hash3(seed ^ 0xA0A0u, c->cx, i, c->cz);
-        int ox = (int)(r & 15u);
-        int oz = (int)((r >> 4) & 15u);
-        int oy = 6 + (int)((r >> 8) % 80u);
-        place_ore_vein(c, seed + (uint32_t)i, ox, oy, oz, BLOCK_COAL_ORE, 6);
+        place_ore_vein(c, seed + (uint32_t)i, (int)(r & 15u), 6 + (int)((r >> 8) % 80u), (int)((r >> 4) & 15u), BLOCK_COAL_ORE, 6);
     }
     for (int i = 0; i < 10; i++) {
         uint32_t r = hash3(seed ^ 0xB0B0u, c->cx, i, c->cz);
-        int ox = (int)(r & 15u);
-        int oz = (int)((r >> 4) & 15u);
-        int oy = 5 + (int)((r >> 8) % 56u);
-        place_ore_vein(c, seed + (uint32_t)i, ox, oy, oz, BLOCK_IRON_ORE, 5);
+        place_ore_vein(c, seed + (uint32_t)i, (int)(r & 15u), 5 + (int)((r >> 8) % 56u), (int)((r >> 4) & 15u), BLOCK_IRON_ORE, 5);
     }
     for (int i = 0; i < 3; i++) {
         uint32_t r = hash3(seed ^ 0xC0C0u, c->cx, i, c->cz);
-        int ox = (int)(r & 15u);
-        int oz = (int)((r >> 4) & 15u);
-        int oy = 5 + (int)((r >> 8) % 28u);
-        place_ore_vein(c, seed + (uint32_t)i, ox, oy, oz, BLOCK_GOLD_ORE, 4);
+        place_ore_vein(c, seed + (uint32_t)i, (int)(r & 15u), 5 + (int)((r >> 8) % 28u), (int)((r >> 4) & 15u), BLOCK_GOLD_ORE, 4);
     }
     for (int i = 0; i < 4; i++) {
         uint32_t r = hash3(seed ^ 0xD0D0u, c->cx, i, c->cz);
-        int ox = (int)(r & 15u);
-        int oz = (int)((r >> 4) & 15u);
-        int oy = 5 + (int)((r >> 8) % 14u);
-        place_ore_vein(c, seed + (uint32_t)i, ox, oy, oz, BLOCK_REDSTONE_ORE, 4);
+        place_ore_vein(c, seed + (uint32_t)i, (int)(r & 15u), 5 + (int)((r >> 8) % 14u), (int)((r >> 4) & 15u), BLOCK_REDSTONE_ORE, 4);
     }
     for (int i = 0; i < 2; i++) {
         uint32_t r = hash3(seed ^ 0xE0E0u, c->cx, i, c->cz);
-        int ox = (int)(r & 15u);
-        int oz = (int)((r >> 4) & 15u);
-        int oy = 10 + (int)((r >> 8) % 22u);
-        place_ore_vein(c, seed + (uint32_t)i, ox, oy, oz, BLOCK_LAPIS_ORE, 4);
+        place_ore_vein(c, seed + (uint32_t)i, (int)(r & 15u), 10 + (int)((r >> 8) % 22u), (int)((r >> 4) & 15u), BLOCK_LAPIS_ORE, 4);
     }
     {
         uint32_t r = hash3(seed ^ 0xF0F0u, c->cx, 0, c->cz);
         if ((r & 1u) == 0) {
-            int ox = (int)((r >> 2) & 15u);
-            int oz = (int)((r >> 6) & 15u);
-            int oy = 4 + (int)((r >> 10) % 12u);
-            place_ore_vein(c, seed + 99u, ox, oy, oz, BLOCK_DIAMOND_ORE, 4);
+            place_ore_vein(c, seed + 99u, (int)((r >> 2) & 15u), 4 + (int)((r >> 10) % 12u), (int)((r >> 6) & 15u), BLOCK_DIAMOND_ORE, 4);
         }
     }
 
-    /* 4. Surface Features: Trees, Flora, Snow Layers */
+    /* 4. Surface Features */
     for (int z = 0; z < CHUNK_D; z++) {
         for (int x = 0; x < CHUNK_W; x++) {
-            int32_t wx = base_wx + x;
-            int32_t wz = base_wz + z;
             int h = surf_y[x][z];
+            if (h < SEA_LEVEL) continue;
+            BlockId top = (BlockId)c->blocks[chunk_idx(x, h, z)];
+            if (c->blocks[chunk_idx(x, h + 1, z)] != BLOCK_AIR) continue;
+
             BiomeId b = col_biome[x][z];
-            BlockId top = get_blk(c, x, h, z);
-            if (h < SEA_LEVEL || get_blk(c, x, h + 1, z) != BLOCK_AIR) continue;
+            uint32_t rh = hash3(seed ^ 0x55AA55AAu, base_wx + x, h, base_wz + z);
 
-            uint32_t rh = hash3(seed ^ 0x55AA55AAu, wx, h, wz);
-
-            /* Snow layer in Taiga or high Mountains */
             if (b == BIOME_TAIGA && top == BLOCK_GRASS) {
                 set_blk(c, x, h + 1, z, BLOCK_SNOW_LAYER);
+                if ((uint8_t)(h + 1) > max_y) max_y = (uint8_t)(h + 1);
             }
 
-            /* Trees (kept in interior 2..13 so canopy stays inside chunk) */
             if (x >= 2 && x <= 13 && z >= 2 && z <= 13) {
                 if (b == BIOME_FOREST && top == BLOCK_GRASS && (rh % 35u) == 0) {
-                    place_oak_tree(c, x, h + 1, z, rh >> 8, (rh & 64u) != 0);
+                    place_oak_tree(c, x, h + 1, z, rh >> 8, (rh & 64u) != 0, &max_y);
                     continue;
                 }
                 if (b == BIOME_PLAINS && top == BLOCK_GRASS && (rh % 180u) == 0) {
-                    place_oak_tree(c, x, h + 1, z, rh >> 8, false);
+                    place_oak_tree(c, x, h + 1, z, rh >> 8, false, &max_y);
                     continue;
                 }
                 if (b == BIOME_SWAMP && top == BLOCK_GRASS && (rh % 65u) == 0) {
-                    place_oak_tree(c, x, h + 1, z, rh >> 8, false);
+                    place_oak_tree(c, x, h + 1, z, rh >> 8, false, &max_y);
                     continue;
                 }
                 if (b == BIOME_TAIGA && top == BLOCK_GRASS && (rh % 40u) == 0) {
-                    place_spruce_tree(c, x, h + 1, z, rh >> 8);
+                    place_spruce_tree(c, x, h + 1, z, rh >> 8, &max_y);
                     continue;
                 }
             }
 
-            /* Cacti in Desert */
             if (b == BIOME_DESERT && top == BLOCK_SAND && (rh % 90u) == 0) {
                 int ch = 2 + (int)((rh >> 8) & 1u);
                 for (int dy = 1; dy <= ch && h + dy < CHUNK_H; dy++) {
                     set_blk(c, x, h + dy, z, BLOCK_CACTUS);
+                    if ((uint8_t)(h + dy) > max_y) max_y = (uint8_t)(h + dy);
                 }
                 continue;
             }
 
-            /* Sugar cane near water */
             if ((top == BLOCK_SAND || top == BLOCK_GRASS) && h == SEA_LEVEL && (rh % 28u) == 0) {
-                bool near_water = (get_blk(c, x - 1, h, z) == BLOCK_WATER) ||
-                                  (get_blk(c, x + 1, h, z) == BLOCK_WATER) ||
-                                  (get_blk(c, x, h, z - 1) == BLOCK_WATER) ||
-                                  (get_blk(c, x, h, z + 1) == BLOCK_WATER);
-                if (near_water) {
+                if (get_blk(c, x - 1, h, z) == BLOCK_WATER || get_blk(c, x + 1, h, z) == BLOCK_WATER ||
+                    get_blk(c, x, h, z - 1) == BLOCK_WATER || get_blk(c, x, h, z + 1) == BLOCK_WATER) {
                     int sh = 2 + (int)((rh >> 8) & 1u);
                     for (int dy = 1; dy <= sh && h + dy < CHUNK_H; dy++) {
                         set_blk(c, x, h + dy, z, BLOCK_SUGAR_CANE);
+                        if ((uint8_t)(h + dy) > max_y) max_y = (uint8_t)(h + dy);
                     }
                     continue;
                 }
             }
 
-            /* Tall grass & flowers */
             if (top == BLOCK_GRASS && (b == BIOME_PLAINS || b == BIOME_FOREST || b == BIOME_SWAMP)) {
                 uint32_t pf = rh % 100u;
-                if (pf < 12u) {
-                    set_blk(c, x, h + 1, z, BLOCK_TALL_GRASS);
-                } else if (pf == 12u) {
-                    set_blk(c, x, h + 1, z, BLOCK_FLOWER_RED);
-                } else if (pf == 13u) {
-                    set_blk(c, x, h + 1, z, BLOCK_FLOWER_YELLOW);
-                }
+                if (pf < 12u)      { set_blk(c, x, h + 1, z, BLOCK_TALL_GRASS);    if ((uint8_t)(h + 1) > max_y) max_y = (uint8_t)(h + 1); }
+                else if (pf == 12u){ set_blk(c, x, h + 1, z, BLOCK_FLOWER_RED);    if ((uint8_t)(h + 1) > max_y) max_y = (uint8_t)(h + 1); }
+                else if (pf == 13u){ set_blk(c, x, h + 1, z, BLOCK_FLOWER_YELLOW); if ((uint8_t)(h + 1) > max_y) max_y = (uint8_t)(h + 1); }
             }
         }
     }
@@ -448,18 +472,13 @@ void worldgen_generate_chunk(World *w, Chunk *c) {
     {
         uint32_t dr = hash3(seed ^ 0xDEAD1234u, c->cx, 42, c->cz);
         if ((dr % 48u) == 0) {
-            int rx = 5, rz = 5;
-            int ry = 20 + (int)((dr >> 8) % 16u);
+            int rx = 5, rz = 5, ry = 20 + (int)((dr >> 8) % 16u);
             for (int dy = 0; dy <= 4; dy++) {
                 for (int dx = 0; dx <= 5; dx++) {
                     for (int dz = 0; dz <= 5; dz++) {
                         bool wall = (dy == 0 || dy == 4 || dx == 0 || dx == 5 || dz == 0 || dz == 5);
-                        if (wall) {
-                            BlockId wb = (((dx + dz + dy) & 1) == 0) ? BLOCK_MOSSY_COBBLE : BLOCK_COBBLESTONE;
-                            set_blk(c, rx + dx, ry + dy, rz + dz, wb);
-                        } else {
-                            set_blk(c, rx + dx, ry + dy, rz + dz, BLOCK_AIR);
-                        }
+                        set_blk(c, rx + dx, ry + dy, rz + dz,
+                                wall ? ((((dx + dz + dy) & 1) == 0) ? BLOCK_MOSSY_COBBLE : BLOCK_COBBLESTONE) : BLOCK_AIR);
                     }
                 }
             }
@@ -468,23 +487,16 @@ void worldgen_generate_chunk(World *w, Chunk *c) {
         }
     }
 
-    /* 6. Compute max_y and section_empty flags */
-    uint8_t max_y = 0;
+    /* 6. Fast section_empty / section_dirty flags using max_y */
+    int max_sec = max_y / SECTION_H;
     for (int s = 0; s < CHUNK_SECTIONS; s++) {
-        bool empty = true;
-        int y0 = s * SECTION_H;
-        int y1 = y0 + SECTION_H;
-        for (int y = y0; y < y1; y++) {
-            const uint8_t *row = &c->blocks[y << 8];
-            for (int i = 0; i < 256; i++) {
-                if (row[i] != BLOCK_AIR) {
-                    empty = false;
-                    if ((uint8_t)y > max_y) max_y = (uint8_t)y;
-                }
-            }
+        if (s > max_sec) {
+            c->section_empty[s] = 1;
+            c->section_dirty[s] = 0;
+        } else {
+            c->section_empty[s] = 0;
+            c->section_dirty[s] = 1;
         }
-        c->section_empty[s] = empty ? 1 : 0;
-        c->section_dirty[s] = empty ? 0 : 1;
     }
     c->max_y = max_y;
     c->generated = true;
@@ -496,36 +508,52 @@ static bool is_safe_flat_spawn(uint32_t seed, int32_t x, int32_t z, int *out_h, 
     int h = sample_height(seed, x, z, &b);
     if (b == BIOME_OCEAN || h < SEA_LEVEL + 2 || h > SEA_LEVEL + 20) return false;
 
-    /* Avoid ravines and ravine edges */
     for (int oz = -4; oz <= 4; oz += 4) {
         for (int ox = -4; ox <= 4; ox += 4) {
-            float rv = value_noise2d(seed ^ 0xCAFEBABEu, (float)(x + ox) * 0.012f, (float)(z + oz) * 0.012f);
-            if (fabsf(rv) < 0.045f) return false;
+            if (fabsf(value_noise2d(seed ^ 0xCAFEBABEu, (float)(x + ox) * 0.012f, (float)(z + oz) * 0.012f)) < 0.045f) {
+                return false;
+            }
         }
     }
 
-    /* Require gentle terrain slope */
     int h_e = sample_height(seed, x + 3, z, NULL);
     int h_w = sample_height(seed, x - 3, z, NULL);
     int h_n = sample_height(seed, x, z - 3, NULL);
     int h_s = sample_height(seed, x, z + 3, NULL);
-    if (abs(h_e - h) > 2 || abs(h_w - h) > 2 || abs(h_n - h) > 2 || abs(h_s - h) > 2) {
-        return false;
-    }
+    if (abs(h_e - h) > 2 || abs(h_w - h) > 2 || abs(h_n - h) > 2 || abs(h_s - h) > 2) return false;
 
     *out_h = h;
     *out_b = b;
     return true;
 }
 
+static bool chunk_col_clear_at(World *w, Chunk *tmp, int32_t x, int32_t z, int h) {
+    if (!w || !tmp || h < SEA_LEVEL + 1 || h + 3 >= CHUNK_H) return false;
+    int32_t cx = cz_div_floor(x, CHUNK_W);
+    int32_t cz = cz_div_floor(z, CHUNK_D);
+    if (!tmp->generated || tmp->cx != cx || tmp->cz != cz) {
+        memset(tmp, 0, sizeof(*tmp));
+        tmp->cx = cx;
+        tmp->cz = cz;
+        worldgen_generate_chunk(w, tmp);
+    }
+    int lx = cz_mod_pos(x, CHUNK_W);
+    int lz = cz_mod_pos(z, CHUNK_D);
+    BlockId g = (BlockId)tmp->blocks[chunk_idx(lx, h, lz)];
+    BlockId b1 = (BlockId)tmp->blocks[chunk_idx(lx, h + 1, lz)];
+    BlockId b2 = (BlockId)tmp->blocks[chunk_idx(lx, h + 2, lz)];
+    BlockId b3 = (BlockId)tmp->blocks[chunk_idx(lx, h + 3, lz)];
+    return block_is_solid(g) && !block_is_fluid(g) &&
+           b1 == BLOCK_AIR && b2 == BLOCK_AIR && b3 == BLOCK_AIR;
+}
+
 void worldgen_find_spawn(World *w, float *out_x, float *out_y, float *out_z) {
     uint32_t seed = w ? w->seed : 12345u;
-    int32_t best_x = 8;
-    int32_t best_z = 8;
+    int32_t best_x = 8, best_z = 8;
     int best_h = 52;
     bool has_fallback = false;
+    Chunk *tmp = w ? (Chunk *)calloc(1, sizeof(Chunk)) : NULL;
 
-    /* Search outward for a flat, scenic Plains or Forest clearing away from ravines */
     for (int r = 0; r <= 256; r += 8) {
         for (int dx = -r; dx <= r; dx += 8) {
             for (int dz = -r; dz <= r; dz += 8) {
@@ -533,28 +561,22 @@ void worldgen_find_spawn(World *w, float *out_x, float *out_y, float *out_z) {
                 int h = 0;
                 BiomeId b = BIOME_PLAINS;
                 if (!is_safe_flat_spawn(seed, dx, dz, &h, &b)) continue;
-
+                if (tmp && !chunk_col_clear_at(w, tmp, dx, dz, h)) continue;
                 if (b == BIOME_PLAINS || b == BIOME_FOREST) {
-                    best_x = dx;
-                    best_z = dz;
-                    best_h = h;
+                    best_x = dx; best_z = dz; best_h = h;
                     goto found;
                 }
                 if (!has_fallback) {
-                    best_x = dx;
-                    best_z = dz;
-                    best_h = h;
+                    best_x = dx; best_z = dz; best_h = h;
                     has_fallback = true;
                 }
             }
         }
     }
-
-    if (!has_fallback) {
-        best_h = sample_height(seed, best_x, best_z, NULL);
-    }
+    if (!has_fallback) best_h = sample_height(seed, best_x, best_z, NULL);
 
 found:
+    free(tmp);
     if (out_x) *out_x = (float)best_x + 0.5f;
     if (out_y) *out_y = (float)(best_h + 2);
     if (out_z) *out_z = (float)best_z + 0.5f;

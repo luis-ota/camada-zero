@@ -67,7 +67,7 @@ OBJS := $(patsubst src/%.c,$(BUILD_DIR)/%.o,$(SRCS))
 R36S_OBJS := $(patsubst src/%.c,$(R36S_BUILD_DIR)/%.o,$(SRCS))
 UNKERNEL_OBJS := $(patsubst src/%.c,$(UNKERNEL_BUILD_DIR)/%.o,$(UNKERNEL_SRCS))
 
-.PHONY: all host r36s unkernel clean
+.PHONY: all host r36s unkernel test bench clean
 
 all: host
 
@@ -97,6 +97,44 @@ $(UNKERNEL_TARGET): $(UNKERNEL_OBJS)
 $(UNKERNEL_BUILD_DIR)/%.o: src/%.c
 	@mkdir -p $(dir $@)
 	$(ZIG_CC) $(UNKERNEL_CFLAGS) -c $< -o $@
+
+WORLD_SRCS := \
+	src/world/blocks.c \
+	src/world/chunk.c \
+	src/world/worldgen.c \
+	src/world/lighting.c \
+	src/world/fluids.c \
+	src/world/world_save.c
+
+CORE_SIM_SRCS := \
+	$(WORLD_SRCS) \
+	src/gameplay/player.c \
+	src/gameplay/raycast.c \
+	src/gameplay/inventory.c \
+	src/gameplay/crafting.c \
+	src/gameplay/dynamics.c \
+	src/mobs/mobs.c \
+	src/mobs/mob_ai.c \
+	src/mobs/combat.c
+
+test: build/invariants_verify build/prop_tests
+	./build/invariants_verify
+	./build/prop_tests
+
+build/invariants_verify: tests/invariants_verify.c $(CORE_SIM_SRCS)
+	@mkdir -p build
+	$(CC) $(CFLAGS) -o $@ $^ -lm -lpthread
+
+build/prop_tests: tests/prop_tests.c $(CORE_SIM_SRCS) src/render/atlas.c src/render/entity_render.c src/ui_io/input.c src/ui_io/font.c src/ui_io/autodemo.c
+	@mkdir -p build
+	$(CC) $(CFLAGS) -o $@ $^ -lSDL2 -lm -lpthread
+
+bench: build/bench
+	./build/bench
+
+build/bench: tests/bench.c $(WORLD_SRCS) src/gameplay/raycast.c
+	@mkdir -p build
+	$(CC) -std=c11 -O3 -ffast-math -Wall -Wextra -Wno-unused-parameter -Isrc -o $@ $^ -lm -lpthread
 
 clean:
 	rm -rf build $(TARGET) $(R36S_TARGET) $(UNKERNEL_TARGET)

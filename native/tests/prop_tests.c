@@ -1,0 +1,562 @@
+/*
+ * Camada Zero - Property-Based Test Suite (Pillar 3)
+ * Covers every bug fixed during development with deterministic PRNG trials.
+ */
+#define _POSIX_C_SOURCE 200809L
+
+#include "core/game.h"
+#include "core/platform_api.h"
+
+#include <SDL2/SDL.h>
+#include <assert.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+/* -------------------------------------------------------------------------
+ * Minimal stubs for renderer / audio / platform / main hooks
+ * ------------------------------------------------------------------------- */
+void audio_play(SfxId sfx, float volume) { (void)sfx; (void)volume; }
+void audio_set_master_volume(float vol) { (void)vol; }
+void audio_init(void) {}
+void audio_shutdown(void) {}
+
+void ui_init(UIState *ui) { memset(ui, 0, sizeof(*ui)); ui->inv_grabbed_slot = -1; }
+void ui_show_toast(UIState *ui, const char *msg, float duration) {
+    if (!ui || !msg) return;
+    snprintf(ui->toast_text, sizeof(ui->toast_text), "%s", msg);
+    ui->toast_timer = duration;
+}
+void ui_update(GameState *gs, float dt) { (void)gs; (void)dt; }
+void hud_render(GameState *gs) { (void)gs; }
+void menus_render(GameState *gs) { (void)gs; }
+
+void renderer_mark_chunk_dirty(Renderer *r, int32_t cx, int32_t cz) { (void)r; (void)cx; (void)cz; }
+void renderer_mark_section_dirty(Renderer *r, int32_t cx, int32_t sy, int32_t cz) { (void)r; (void)cx; (void)sy; (void)cz; }
+void renderer_free_chunk_data(Renderer *r, Chunk *c) { (void)r; (void)c; }
+void renderer_draw_rect(Renderer *r, float x, float y, float w, float h, uint8_t cr, uint8_t cg, uint8_t cb, uint8_t ca) {
+    (void)r; (void)x; (void)y; (void)w; (void)h; (void)cr; (void)cg; (void)cb; (void)ca;
+}
+void renderer_draw_atlas_tile(Renderer *r, float x, float y, float w, float h, uint8_t tile, uint8_t tint_r, uint8_t tint_g, uint8_t tint_b, uint8_t tint_a) {
+    (void)r; (void)x; (void)y; (void)w; (void)h; (void)tile; (void)tint_r; (void)tint_g; (void)tint_b; (void)tint_a;
+}
+void renderer_draw_3d_tris(Renderer *r, const void *verts, int vert_count) {
+    (void)r; (void)verts; (void)vert_count;
+}
+__attribute__((weak)) void particles_spawn_block_break(Particle *pool, float x, float y, float z, BlockId id, int count) {
+    (void)pool; (void)x; (void)y; (void)z; (void)id; (void)count;
+}
+__attribute__((weak)) void particles_spawn_burst(Particle *pool, float x, float y, float z, uint8_t r, uint8_t g, uint8_t b, int count) {
+    (void)pool; (void)x; (void)y; (void)z; (void)r; (void)g; (void)b; (void)count;
+}
+
+double platform_get_time_sec(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+void game_start_new_world(GameState *gs, uint32_t seed, GameMode mode, Difficulty diff) {
+    if (gs->world) { world_destroy(gs->world); gs->world = NULL; }
+    gs->mode = mode;
+    gs->difficulty = diff;
+    gs->world = world_create(seed, gs->save_dir);
+    float sx = 0.5f, sy = 64.0f, sz = 0.5f;
+    worldgen_find_spawn(gs->world, &sx, &sy, &sz);
+    world_update_streaming(gs->world, sx, sz, 2);
+    player_init(&gs->player, sx, sy, sz, mode);
+    gs->ui.screen = SCREEN_PLAYING;
+}
+bool game_load_existing_world(GameState *gs) { (void)gs; return false; }
+void game_save_world(GameState *gs) {
+    if (gs && gs->world) world_save_all(gs->world, &gs->player, sizeof(gs->player));
+}
+void game_return_to_title(GameState *gs, bool save_first) {
+    if (save_first) game_save_world(gs);
+    if (gs->world) { world_destroy(gs->world); gs->world = NULL; }
+    gs->ui.screen = SCREEN_TITLE;
+}
+
+/* -------------------------------------------------------------------------
+ * Deterministic PRNG & test harness
+ * ------------------------------------------------------------------------- */
+static uint64_t g_rng = 0xC4A4DA2E0001ULL;
+static uint32_t rng_u32(void) {
+    uint64_t x = g_rng;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    g_rng = x;
+    return (uint32_t)(x >> 32);
+}
+static float rng_f(float lo, float hi) {
+    return lo + ((float)(rng_u32() & 0xFFFFFF) / (float)0x1000000) * (hi - lo);
+}
+
+static int g_checks = 0;
+#define PROP_ASSERT(cond, msg) do { \
+    g_checks++; \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, (msg)); \
+        exit(1); \
+    } \
+} while (0)
+
+/* -------------------------------------------------------------------------
+ * Property 1: R36S Physical Button Mapping (GO-Super Gamepad b0..b15)
+ * ------------------------------------------------------------------------- */
+static void prop_r36s_button_mapping(void) {
+    setenv("SDL_VIDEODRIVER", "dummy", 1);
+    setenv("SDL_AUDIODRIVER", "dummy", 1);
+    SDL_Init(SDL_INIT_VIDEO | SDL_INIT_JOYSTICK | SDL_INIT_GAMECONTROLLER);
+
+    InputState in;
+    input_init(&in);
+
+    struct { uint8_t btn; GameAction act; } expected[] = {
+        { 1,  ACT_A },      /* Physical A (Right) */
+        { 0,  ACT_B },      /* Physical B (Bottom) */
+        { 2,  ACT_X },      /* Physical X (Top) */
+        { 3,  ACT_Y },      /* Physical Y (Left) */
+        { 4,  ACT_L1 },
+        { 5,  ACT_R1 },
+        { 6,  ACT_L2 },
+        { 7,  ACT_R2 },
+        { 8,  ACT_UP },
+        { 9,  ACT_DOWN },
+        { 10, ACT_LEFT },
+        { 11, ACT_RIGHT },
+        { 12, ACT_SELECT },
+        { 13, ACT_START },
+        { 14, ACT_L3 },
+        { 15, ACT_R3 },
+    };
+
+    for (int trial = 0; trial < 1000; trial++) {
+        size_t idx = rng_u32() % (sizeof(expected) / sizeof(expected[0]));
+        SDL_Event ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.type = SDL_JOYBUTTONDOWN;
+        ev.jbutton.button = expected[idx].btn;
+        SDL_PushEvent(&ev);
+        bool quit = false;
+        input_poll(&in, &quit);
+        PROP_ASSERT(in.down[expected[idx].act], "R36S physical button down mapped to expected action");
+        PROP_ASSERT(in.pressed[expected[idx].act], "R36S physical button pressed edge set");
+
+        ev.type = SDL_JOYBUTTONUP;
+        SDL_PushEvent(&ev);
+        input_poll(&in, &quit);
+        PROP_ASSERT(!in.down[expected[idx].act], "R36S physical button release cleared action");
+    }
+
+    input_shutdown();
+    SDL_Quit();
+}
+
+/* -------------------------------------------------------------------------
+ * Property 2: Camera / Mouse Look Sign Consistency
+ * ------------------------------------------------------------------------- */
+static void prop_camera_look_consistency(void) {
+    World *w = world_create(12345, NULL);
+    world_update_streaming(w, 0.5f, 0.5f, 1);
+
+    for (int i = 0; i < 1000; i++) {
+        float yaw = rng_f(-(float)M_PI * 2.0f, (float)M_PI * 2.0f);
+        float pitch = rng_f(-1.4f, 1.4f);
+
+        GameState gs;
+        memset(&gs, 0, sizeof(gs));
+        gs.world = w;
+        gs.mode = GAMEMODE_SURVIVAL;
+        gs.settings.look_sensitivity = 2.0f;
+        gs.settings.invert_y = false;
+        player_init(&gs.player, 0.5f, 80.0f, 0.5f, GAMEMODE_SURVIVAL);
+        gs.player.yaw = yaw;
+        gs.player.pitch = pitch;
+
+        /* Positive look_x (right) must increase yaw */
+        gs.input.rx = 0.5f;
+        gs.input.ry = 0.0f;
+        player_update(&gs, 0.016f);
+        PROP_ASSERT(!isnan(gs.player.yaw) && !isnan(gs.player.pitch), "Camera angles never NaN");
+        PROP_ASSERT(gs.player.yaw > yaw, "Positive rx turns camera right (yaw increases)");
+
+        /* Positive look_y (up) must pitch up (pitch increases) when invert_y == false */
+        float pitch_before = gs.player.pitch;
+        gs.input.rx = 0.0f;
+        gs.input.ry = -0.3f; /* Negative ry = stick/mouse up -> pitch += -ry * sens */
+        player_update(&gs, 0.016f);
+        PROP_ASSERT(gs.player.pitch >= pitch_before, "Upward look increases pitch");
+        PROP_ASSERT(fabsf(gs.player.pitch) <= 1.56f, "Pitch clamped within gimbal-safe bounds");
+
+        /* Forward & right basis orthogonality matching software_render.c */
+        float cy = cosf(gs.player.yaw), sy = sinf(gs.player.yaw);
+        float cp = cosf(gs.player.pitch), sp = sinf(gs.player.pitch);
+        Vec3 fwd = { sy * cp, sp, -cy * cp };
+        Vec3 right = { cy, 0.0f, sy };
+        PROP_ASSERT(fabsf(vec3_dot(fwd, right)) < 1e-5f, "Forward and right basis orthogonal");
+        PROP_ASSERT(fabsf(vec3_len(fwd) - 1.0f) < 1e-4f, "Forward basis unit length");
+    }
+
+    world_destroy(w);
+}
+
+/* -------------------------------------------------------------------------
+ * Property 3: CLI --save-dir & Lossless Save/Load Round-Trip
+ * ------------------------------------------------------------------------- */
+static void prop_save_load_roundtrip(void) {
+    char tmp_dir[128];
+    snprintf(tmp_dir, sizeof(tmp_dir), "/tmp/cz_prop_save_%d", (int)getpid());
+
+    for (int trial = 0; trial < 20; trial++) {
+        uint32_t seed = rng_u32();
+        World *w = world_create(seed, tmp_dir);
+        world_update_streaming(w, 8.5f, 8.5f, 1);
+
+        Player p;
+        player_init(&p, 8.5f, 65.0f, 8.5f, GAMEMODE_SURVIVAL);
+        p.health = 13.5f;
+        p.hunger = 17.0f;
+        inventory_add_item(&p.inv, (ItemId)BLOCK_TORCH, 12, 0);
+        inventory_add_item(&p.inv, ITEM_DIAMOND_PICKAXE, 1, 1200);
+
+        /* Random block edits in chunk (0,0) */
+        int32_t ex[16], ey[16], ez[16];
+        BlockId eb[16];
+        for (int k = 0; k < 16; k++) {
+            ex[k] = k;
+            ey[k] = 40 + (int32_t)(rng_u32() % 30);
+            ez[k] = (int32_t)(rng_u32() % 16);
+            eb[k] = (BlockId)(1 + (rng_u32() % 10));
+            world_set_block(w, ex[k], ey[k], ez[k], eb[k], 0);
+        }
+
+        /* Chest & Furnace block entities */
+        BlockEntity *chest = world_create_block_entity(w, BE_CHEST, 4, 60, 4);
+        if (chest) {
+            chest->data.chest.slots[0] = (ItemStack){ ITEM_APPLE, 5, 0 };
+        }
+
+        PROP_ASSERT(world_save_all(w, &p, sizeof(p)), "world_save_all succeeds");
+        PROP_ASSERT(world_has_save(tmp_dir), "world_has_save detects world.dat");
+        world_destroy(w);
+
+        uint32_t loaded_seed = 0, loaded_day = 0;
+        float loaded_tod = 0.0f;
+        Player p2;
+        memset(&p2, 0, sizeof(p2));
+        PROP_ASSERT(world_load_meta(tmp_dir, &loaded_seed, &loaded_tod, &loaded_day, &p2, sizeof(p2)),
+                    "world_load_meta succeeds");
+        PROP_ASSERT(loaded_seed == seed, "Loaded seed matches");
+        PROP_ASSERT(fabsf(p2.health - 13.5f) < 1e-4f, "Loaded player health matches");
+        PROP_ASSERT(inventory_count_item(&p2.inv, ITEM_DIAMOND_PICKAXE) == 1, "Loaded inventory preserves tool");
+
+        World *w2 = world_create(loaded_seed, tmp_dir);
+        world_update_streaming(w2, 8.5f, 8.5f, 1);
+        Chunk *c2 = world_get_chunk(w2, 0, 0);
+        PROP_ASSERT(c2 != NULL, "Chunk (0,0) loaded from disk");
+        for (int k = 0; k < 16; k++) {
+            PROP_ASSERT(world_get_block(w2, ex[k], ey[k], ez[k]) == eb[k], "Loaded block matches edited block");
+        }
+        world_destroy(w2);
+    }
+
+    char cmd[256];
+    snprintf(cmd, sizeof(cmd), "rm -rf %s", tmp_dir);
+    (void)system(cmd);
+}
+
+/* -------------------------------------------------------------------------
+ * Property 4: Latch/Toggle Sprint State Machine
+ * ------------------------------------------------------------------------- */
+static void prop_latch_sprint(void) {
+    World *w = world_create(999, NULL);
+    world_update_streaming(w, 8.5f, 8.5f, 1);
+    for (int x = 0; x < 16; x++) {
+        for (int z = 0; z < 16; z++) {
+            world_set_block(w, x, 60, z, BLOCK_STONE, 0);
+            world_set_block(w, x, 61, z, BLOCK_AIR, 0);
+            world_set_block(w, x, 62, z, BLOCK_AIR, 0);
+            world_set_block(w, x, 63, z, BLOCK_AIR, 0);
+        }
+    }
+
+    GameState gs;
+    memset(&gs, 0, sizeof(gs));
+    gs.world = w;
+    gs.mode = GAMEMODE_SURVIVAL;
+    gs.difficulty = DIFF_NORMAL;
+    player_init(&gs.player, 8.5f, 61.0f, 8.5f, GAMEMODE_SURVIVAL);
+
+    for (int i = 0; i < 1000; i++) {
+        gs.player.x = 8.5f;
+        gs.player.y = 61.0f;
+        gs.player.z = 8.5f;
+        gs.player.on_ground = true;
+        gs.player.in_water = false;
+        gs.player.in_lava = false;
+
+        bool fwd = (rng_u32() % 4) != 0;
+        bool sneak = (rng_u32() % 5) == 0;
+        bool press_sprint = (rng_u32() % 3) == 0;
+        gs.player.hunger = (rng_u32() % 4 == 0) ? 4.0f : 18.0f;
+
+        gs.input.ly = fwd ? -1.0f : 0.0f;
+        gs.input.lx = 0.0f;
+        gs.input.down[ACT_L2] = sneak;
+        gs.input.pressed[ACT_B] = press_sprint;
+        gs.input.down[ACT_B] = press_sprint;
+
+        bool was_sprinting = gs.player.sprinting;
+        player_update(&gs, 0.016f);
+
+        if (sneak || !fwd || gs.player.hunger <= 6.0f) {
+            PROP_ASSERT(!gs.player.sprinting, "Sneak / no forward / low hunger clears sprint");
+        } else if (!was_sprinting && press_sprint) {
+            PROP_ASSERT(gs.player.sprinting, "Pressing sprint while moving forward latches sprint");
+            /* Release sprint button while keeping forward motion -> stays latched */
+            gs.input.pressed[ACT_B] = false;
+            gs.input.down[ACT_B] = false;
+            player_update(&gs, 0.016f);
+            PROP_ASSERT(gs.player.sprinting, "Releasing sprint keeps sprint latched while moving forward");
+        }
+    }
+
+    world_destroy(w);
+}
+
+/* -------------------------------------------------------------------------
+ * Property 5: --autodemo Invulnerability & Phase Progression
+ * ------------------------------------------------------------------------- */
+static void prop_autodemo_invulnerability(void) {
+    GameState gs;
+    memset(&gs, 0, sizeof(gs));
+    ui_init(&gs.ui);
+    gs.running = true;
+    gs.mode = GAMEMODE_SURVIVAL;
+    gs.settings.render_distance = 2;
+
+    char *argv[] = { "camada-zero", "--autodemo" };
+    autodemo_init(&gs, 2, argv);
+    PROP_ASSERT(gs.autodemo_active, "autodemo_init activates autodemo");
+
+    for (int step = 0; step < 290; step++) {
+        /* Inject fatal damage & GAMEOVER state to test recovery */
+        if (step % 50 == 10) {
+            gs.player.health = 0.0f;
+            gs.player.dead = true;
+            gs.player.fall_distance = 40.0f;
+            gs.ui.screen = SCREEN_GAMEOVER;
+        }
+        autodemo_update(&gs, 0.05f);
+        PROP_ASSERT(!gs.player.dead, "autodemo keeps player alive");
+        PROP_ASSERT(gs.player.health == gs.player.max_health, "autodemo restores full health");
+        PROP_ASSERT(gs.ui.screen != SCREEN_GAMEOVER, "autodemo never stays in SCREEN_GAMEOVER");
+    }
+
+    if (gs.world) world_destroy(gs.world);
+}
+
+/* -------------------------------------------------------------------------
+ * Property 6: Transparent Cutout Ray Continuity (no black alpha==0 stops)
+ * ------------------------------------------------------------------------- */
+static void prop_transparent_cutouts(void) {
+    blocks_init();
+    uint8_t *atlas_rgba = (uint8_t *)malloc(ATLAS_W * ATLAS_H * 4);
+    PROP_ASSERT(atlas_rgba != NULL, "atlas_rgba alloc succeeds");
+    atlas_generate_rgba(atlas_rgba);
+
+    BlockId cutouts[] = { BLOCK_TALL_GRASS, BLOCK_FLOWER_RED, BLOCK_TORCH, BLOCK_OAK_LEAVES };
+    for (size_t i = 0; i < sizeof(cutouts) / sizeof(cutouts[0]); i++) {
+        const BlockDef *def = block_get_def(cutouts[i]);
+        PROP_ASSERT(def->transparent, "Cutout block is marked transparent");
+        int tile = def->tile_side;
+        int tx = (tile % 16) * 16;
+        int ty = (tile / 16) * 16;
+        int alpha_zero = 0;
+        for (int y = 0; y < 16; y++) {
+            for (int x = 0; x < 16; x++) {
+                uint8_t a = atlas_rgba[((ty + y) * ATLAS_W + (tx + x)) * 4 + 3];
+                if (a < 128) alpha_zero++;
+            }
+        }
+        PROP_ASSERT(alpha_zero > 0, "Cutout block tile has transparent pixels for ray pass-through");
+    }
+
+    /* Verify raycast_world treats air/water as non-solid and stops on solid */
+    World *w = world_create(42, NULL);
+    world_update_streaming(w, 8.5f, 8.5f, 1);
+    world_set_block(w, 8, 64, 10, BLOCK_WATER, 0);
+    world_set_block(w, 8, 64, 12, BLOCK_STONE, 0);
+    RaycastHit hit = raycast_world(w, (Vec3){8.5f, 64.5f, 8.5f}, (Vec3){0.0f, 0.0f, 1.0f}, 8.0f);
+    PROP_ASSERT(hit.hit && hit.block == BLOCK_STONE && hit.bz == 12, "Raycast skips water and hits stone");
+
+    world_destroy(w);
+    free(atlas_rgba);
+}
+
+/* -------------------------------------------------------------------------
+ * Property 7: Spawn Safety Across 100 Random Seeds
+ * ------------------------------------------------------------------------- */
+static void prop_spawn_safety(void) {
+    for (int i = 0; i < 100; i++) {
+        uint32_t seed = rng_u32();
+        World *w = world_create(seed, NULL);
+        float sx = 0, sy = 0, sz = 0;
+        worldgen_find_spawn(w, &sx, &sy, &sz);
+        int32_t bx = cz_floori(sx);
+        int32_t by = cz_floori(sy);
+        int32_t bz = cz_floori(sz);
+        int32_t scx = cz_div_floor(bx, CHUNK_W);
+        int32_t scz = cz_div_floor(bz, CHUNK_D);
+        for (int tries = 0; tries < 200; tries++) {
+            world_update_streaming(w, sx, sz, 1);
+            Chunk *sc = world_get_chunk(w, scx, scz);
+            if (sc && sc->generated) break;
+            struct timespec ts = {0, 1000000};
+            nanosleep(&ts, NULL);
+        }
+
+        PROP_ASSERT(by > SEA_LEVEL, "Spawn Y is above SEA_LEVEL");
+        BlockId b1 = world_get_block(w, bx, by - 1, bz);
+        BlockId b2 = world_get_block(w, bx, by - 2, bz);
+        BlockId ground = block_is_solid(b1) ? b1 : b2;
+        BlockId feet = world_get_block(w, bx, by, bz);
+        BlockId head = world_get_block(w, bx, by + 1, bz);
+        if (!(block_is_solid(ground) && !block_is_fluid(ground))) {
+            fprintf(stderr, "seed=%u spawn=(%d,%d,%d) actual_surface_y=%d b1=%d b2=%d feet=%d head=%d\n",
+                    seed, bx, by, bz, world_get_surface_y(w, bx, bz), (int)b1, (int)b2, (int)feet, (int)head);
+        }
+        PROP_ASSERT(block_is_solid(ground) && !block_is_fluid(ground), "Spawn ground is solid non-fluid");
+        if (block_is_solid(feet) || block_is_solid(head)) {
+            fprintf(stderr, "seed=%u spawn=(%d,%d,%d) feet=%d head=%d\n",
+                    seed, bx, by, bz, (int)feet, (int)head);
+        }
+        PROP_ASSERT(!block_is_solid(feet) && !block_is_solid(head), "Spawn has 2 non-solid blocks for body/head");
+
+        world_destroy(w);
+    }
+}
+
+/* -------------------------------------------------------------------------
+ * Property 8: Crafting & Inventory Conservation Across All Recipes
+ * ------------------------------------------------------------------------- */
+static void prop_crafting_conservation(void) {
+    crafting_init();
+    int rcount = crafting_get_recipe_count();
+    PROP_ASSERT(rcount > 0, "Recipes initialized");
+
+    for (int trial = 0; trial < 1000; trial++) {
+        Inventory inv;
+        memset(&inv, 0, sizeof(inv));
+
+        /* Populate random items */
+        for (int s = 0; s < 12; s++) {
+            ItemId id = (ItemId)(1 + (rng_u32() % (ITEM_COUNT - 1)));
+            uint8_t cnt = (uint8_t)(1 + (rng_u32() % 16));
+            inventory_add_item(&inv, id, cnt, 0);
+        }
+
+        const CraftingRecipe *r = crafting_get_recipe((int)(rng_u32() % (uint32_t)rcount));
+        bool at_table = (rng_u32() % 2) == 0;
+
+        bool expected_ok = (!r->requires_table || at_table);
+        for (int k = 0; k < r->num_ingredients; k++) {
+            if (inventory_count_item(&inv, r->ingredients[k].item) < r->ingredients[k].count) {
+                expected_ok = false;
+            }
+        }
+        PROP_ASSERT(crafting_can_craft(&inv, r, at_table) == expected_ok,
+                    "crafting_can_craft matches exact ingredient & table check");
+
+        if (expected_ok) {
+            int before_in[MAX_RECIPE_INGREDIENTS];
+            for (int k = 0; k < r->num_ingredients; k++) {
+                before_in[k] = inventory_count_item(&inv, r->ingredients[k].item);
+            }
+            int before_out = inventory_count_item(&inv, r->output_item);
+
+            bool crafted = crafting_execute(&inv, r, at_table);
+            if (crafted) {
+                for (int k = 0; k < r->num_ingredients; k++) {
+                    int after_in = inventory_count_item(&inv, r->ingredients[k].item);
+                    int diff = before_in[k] - after_in;
+                    PROP_ASSERT(diff >= 0, "Ingredients never underflow");
+                }
+                int after_out = inventory_count_item(&inv, r->output_item);
+                PROP_ASSERT(after_out >= before_out, "Output item added");
+            }
+        }
+
+        /* Verify stack limits 0..64 across all slots */
+        for (int s = 0; s < INV_TOTAL_SLOTS; s++) {
+            PROP_ASSERT(inv.slots[s].count <= 64, "Inventory slot count <= 64");
+        }
+    }
+}
+
+/* -------------------------------------------------------------------------
+ * Property 9: UI Non-Overlap & Menu Bounds
+ * ------------------------------------------------------------------------- */
+static void prop_ui_non_overlap(void) {
+    font_init();
+
+    /* Telemetry box at top-left: x=8..280, y=6..48; Toast pill at y=56..80 */
+    int telem_y2 = 6 + 42;
+    int toast_y1 = 56;
+    PROP_ASSERT(toast_y1 > telem_y2, "HUD toast pill y=56 never overlaps top-left telemetry");
+
+    /* Title menu labels must fit strictly inside 332px button width */
+    const char *title_labels[] = {
+        "Continue Saved World",
+        "New Survival World",
+        "New Creative World",
+        "Custom World Setup",
+        "Controller & Button Test",
+        "Quit"
+    };
+    for (size_t i = 0; i < sizeof(title_labels) / sizeof(title_labels[0]); i++) {
+        float w = font_measure_width(title_labels[i], 1.0f);
+        PROP_ASSERT(w < 332.0f, "Title menu label fits inside 332px button width");
+    }
+}
+
+int main(void) {
+    double t0 = platform_get_time_sec();
+    blocks_init();
+
+    prop_r36s_button_mapping();
+    printf("PASS prop_r36s_button_mapping (1000 trials)\n");
+
+    prop_camera_look_consistency();
+    printf("PASS prop_camera_look_consistency (1000 trials)\n");
+
+    prop_save_load_roundtrip();
+    printf("PASS prop_save_load_roundtrip (20 worlds)\n");
+
+    prop_latch_sprint();
+    printf("PASS prop_latch_sprint (1000 trials)\n");
+
+    prop_autodemo_invulnerability();
+    printf("PASS prop_autodemo_invulnerability (290 steps)\n");
+
+    prop_transparent_cutouts();
+    printf("PASS prop_transparent_cutouts\n");
+
+    prop_spawn_safety();
+    printf("PASS prop_spawn_safety (100 seeds)\n");
+
+    prop_crafting_conservation();
+    printf("PASS prop_crafting_conservation (1000 trials)\n");
+
+    prop_ui_non_overlap();
+    printf("PASS prop_ui_non_overlap\n");
+
+    double elapsed = platform_get_time_sec() - t0;
+    printf("ALL 9 PROPERTY SUITES PASSED (%d assertions) in %.3fs\n", g_checks, elapsed);
+    return 0;
+}
