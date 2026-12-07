@@ -66,6 +66,7 @@ void mesher_free_chunk_data(Chunk *c) {
     c->render_data = NULL;
 }
 
+/* Cached 3x3 chunk neighborhood for zero-overhead boundary lookups */
 typedef struct {
     const Chunk *grid[3][3];
     bool opaque_lut[BLOCK_COUNT];
@@ -137,8 +138,8 @@ static uint8_t get_face_tile(const BlockDef *def, BlockId id, int face, uint8_t 
     return def->tile_side;
 }
 
-static void push_quad(ChunkVertex *buf, int *vert_count, int max_verts,
-                      const ChunkVertex v[4], bool flip_diag) {
+static inline void push_quad(ChunkVertex *buf, int *vert_count, int max_verts,
+                             const ChunkVertex v[4], bool flip_diag) {
     if (*vert_count + 4 > max_verts) return;
     int idx = *vert_count;
     if (!flip_diag) {
@@ -287,81 +288,6 @@ static void emit_cross(ChunkVertex *buf, int *vert_count, int max_verts,
     }
 }
 
-/* 2D Greedy Meshing cell for uniform-AO opaque cube faces */
-typedef struct {
-    bool valid;
-    uint8_t tile;
-    uint8_t sky;
-    uint8_t blk;
-    uint8_t shade;
-    uint8_t r, g, b;
-} GreedyCell;
-
-static GreedyCell s_greedy_grid[16][16];
-
-static inline bool greedy_eq(const GreedyCell *a, const GreedyCell *b) {
-    return a->valid && b->valid &&
-           a->tile == b->tile && a->sky == b->sky && b->blk == a->blk &&
-           a->shade == b->shade && a->r == b->r && a->g == b->g && a->b == b->b;
-}
-
-static void emit_greedy_quad(int face, int d, int u0, int v0, int w, int h,
-                             const GreedyCell *cell, int *opq_verts) {
-    int16_t p00 = (int16_t)(u0 * 16), p01 = (int16_t)((u0 + w) * 16);
-    int16_t q00 = (int16_t)(v0 * 16), q01 = (int16_t)((v0 + h) * 16);
-    int16_t d0 = (int16_t)(d * 16), d1 = (int16_t)((d + 1) * 16);
-    uint8_t uw = (uint8_t)(w * 16), vh = (uint8_t)(h * 16);
-
-    ChunkVertex q[4];
-    for (int i = 0; i < 4; i++) {
-        q[i].tile = cell->tile;
-        q[i].sky_light = cell->sky;
-        q[i].block_light = cell->blk;
-        q[i].shade = cell->shade;
-        q[i].r = cell->r; q[i].g = cell->g; q[i].b = cell->b; q[i].a = 255;
-    }
-
-    switch (face) {
-        case 0: /* +Y: u=x, v=z, d=y */
-            q[0].x=p00; q[0].y=d1; q[0].z=q00; q[0].u=0;  q[0].v=0;
-            q[1].x=p00; q[1].y=d1; q[1].z=q01; q[1].u=0;  q[1].v=vh;
-            q[2].x=p01; q[2].y=d1; q[2].z=q01; q[2].u=uw; q[2].v=vh;
-            q[3].x=p01; q[3].y=d1; q[3].z=q00; q[3].u=uw; q[3].v=0;
-            break;
-        case 1: /* -Y: u=x, v=z, d=y */
-            q[0].x=p00; q[0].y=d0; q[0].z=q00; q[0].u=0;  q[0].v=0;
-            q[1].x=p01; q[1].y=d0; q[1].z=q00; q[1].u=uw; q[1].v=0;
-            q[2].x=p01; q[2].y=d0; q[2].z=q01; q[2].u=uw; q[2].v=vh;
-            q[3].x=p00; q[3].y=d0; q[3].z=q01; q[3].u=0;  q[3].v=vh;
-            break;
-        case 2: /* +X: u=z, v=y, d=x */
-            q[0].x=d1; q[0].y=q00; q[0].z=p01; q[0].u=0;  q[0].v=vh;
-            q[1].x=d1; q[1].y=q00; q[1].z=p00; q[1].u=uw; q[1].v=vh;
-            q[2].x=d1; q[2].y=q01; q[2].z=p00; q[2].u=uw; q[2].v=0;
-            q[3].x=d1; q[3].y=q01; q[3].z=p01; q[3].u=0;  q[3].v=0;
-            break;
-        case 3: /* -X: u=z, v=y, d=x */
-            q[0].x=d0; q[0].y=q00; q[0].z=p00; q[0].u=0;  q[0].v=vh;
-            q[1].x=d0; q[1].y=q00; q[1].z=p01; q[1].u=uw; q[1].v=vh;
-            q[2].x=d0; q[2].y=q01; q[2].z=p01; q[2].u=uw; q[2].v=0;
-            q[3].x=d0; q[3].y=q01; q[3].z=p00; q[3].u=0;  q[3].v=0;
-            break;
-        case 4: /* +Z: u=x, v=y, d=z */
-            q[0].x=p00; q[0].y=q00; q[0].z=d1; q[0].u=0;  q[0].v=vh;
-            q[1].x=p01; q[1].y=q00; q[1].z=d1; q[1].u=uw; q[1].v=vh;
-            q[2].x=p01; q[2].y=q01; q[2].z=d1; q[2].u=uw; q[2].v=0;
-            q[3].x=p00; q[3].y=q01; q[3].z=d1; q[3].u=0;  q[3].v=0;
-            break;
-        default: /* 5: -Z: u=x, v=y, d=z */
-            q[0].x=p01; q[0].y=q00; q[0].z=d0; q[0].u=0;  q[0].v=vh;
-            q[1].x=p00; q[1].y=q00; q[1].z=d0; q[1].u=uw; q[1].v=vh;
-            q[2].x=p00; q[2].y=q01; q[2].z=d0; q[2].u=uw; q[2].v=0;
-            q[3].x=p01; q[3].y=q01; q[3].z=d0; q[3].u=0;  q[3].v=0;
-            break;
-    }
-    push_quad(s_opaque_verts, opq_verts, MAX_VERTS_PER_PASS, q, false);
-}
-
 void mesher_build_section(const World *w, Chunk *c, int sec_y, bool ao_enabled) {
     if (!c || sec_y < 0 || sec_y >= CHUNK_SECTIONS) return;
     if (!c->render_data) {
@@ -395,7 +321,8 @@ void mesher_build_section(const World *w, Chunk *c, int sec_y, bool ao_enabled) 
     MeshNeighborhood nb_cache;
     init_neighborhood(&nb_cache, w, c);
 
-    /* Pass 1: Special shapes & translucent/fluid cubes */
+    /* Direct 1x1 face meshing with cached 3x3 chunk lookup & AO diagonal flip
+     * (enables zero-dependent-read direct texture2D() + hardware Early-Z on Mali-G31) */
     for (int ly = 0; ly < SECTION_H; ly++) {
         int wy = y_base + ly;
         for (int lz = 0; lz < CHUNK_D; lz++) {
@@ -404,10 +331,6 @@ void mesher_build_section(const World *w, Chunk *c, int sec_y, bool ao_enabled) 
                 if (id == BLOCK_AIR) continue;
 
                 const BlockDef *def = block_get_def(id);
-                if (def->shape == RENDER_SHAPE_CUBE && !def->transparent && !def->fluid) {
-                    continue; /* Handled by Pass 2 Greedy Mesher */
-                }
-
                 uint8_t meta = c->meta[chunk_idx(lx, wy, lz)];
                 BiomeId biome = (BiomeId)c->biomes[(lz << 4) | lx];
                 uint8_t tr, tg, tb;
@@ -420,170 +343,111 @@ void mesher_build_section(const World *w, Chunk *c, int sec_y, bool ao_enabled) 
                 if (def->shape == RENDER_SHAPE_CROSS) {
                     emit_cross(s_trans_verts, &trn_verts, MAX_VERTS_PER_PASS,
                                lx, ly, lz, def->tile_side, self_sky, self_blk, tr, tg, tb);
-                } else if (def->shape == RENDER_SHAPE_TORCH) {
+                    continue;
+                }
+                if (def->shape == RENDER_SHAPE_TORCH) {
                     emit_torch(s_opaque_verts, &opq_verts, s_trans_verts, &trn_verts,
                                MAX_VERTS_PER_PASS, lx, ly, lz, def->tile_side);
-                } else if (def->shape == RENDER_SHAPE_SLAB || def->shape == RENDER_SHAPE_BED) {
+                    continue;
+                }
+                if (def->shape == RENDER_SHAPE_SLAB || def->shape == RENDER_SHAPE_BED) {
                     emit_box(s_opaque_verts, &opq_verts, MAX_VERTS_PER_PASS,
                              lx, ly, lz, 0, 0, 0, 16, 8, 16,
                              def->tile_top, def->tile_side, def->tile_bottom,
                              self_sky, self_blk, tr, tg, tb, 255);
-                } else if (def->shape == RENDER_SHAPE_SNOW_LAYER) {
+                    continue;
+                }
+                if (def->shape == RENDER_SHAPE_SNOW_LAYER) {
                     emit_box(s_opaque_verts, &opq_verts, MAX_VERTS_PER_PASS,
                              lx, ly, lz, 0, 0, 0, 16, 2, 16,
                              def->tile_top, def->tile_side, def->tile_bottom,
                              self_sky, self_blk, 255, 255, 255, 255);
-                } else if (def->shape == RENDER_SHAPE_CACTUS) {
+                    continue;
+                }
+                if (def->shape == RENDER_SHAPE_CACTUS) {
                     emit_box(s_opaque_verts, &opq_verts, MAX_VERTS_PER_PASS,
                              lx, ly, lz, 1, 0, 1, 15, 16, 15,
                              def->tile_top, def->tile_side, def->tile_bottom,
                              self_sky, self_blk, 255, 255, 255, 255);
-                } else if (def->shape == RENDER_SHAPE_LADDER) {
+                    continue;
+                }
+                if (def->shape == RENDER_SHAPE_LADDER) {
                     emit_box(s_trans_verts, &trn_verts, MAX_VERTS_PER_PASS,
                              lx, ly, lz, 0, 0, 14, 16, 16, 16,
                              def->tile_side, def->tile_side, def->tile_side,
                              self_sky, self_blk, 255, 255, 255, 255);
-                } else if (def->shape == RENDER_SHAPE_DOOR) {
+                    continue;
+                }
+                if (def->shape == RENDER_SHAPE_DOOR) {
                     emit_box(s_trans_verts, &trn_verts, MAX_VERTS_PER_PASS,
                              lx, ly, lz, 0, 0, 0, 16, 16, 3,
                              def->tile_side, def->tile_side, def->tile_side,
                              self_sky, self_blk, 255, 255, 255, 255);
-                } else {
-                    /* Transparent/fluid cube (water, glass, leaves, ice) */
-                    uint8_t alpha = (id == BLOCK_WATER) ? 185 : (id == BLOCK_ICE) ? 195 : 255;
-                    int16_t top_y = 16;
-                    if (def->fluid) {
-                        BlockId above = sample_block_fast(&nb_cache, lx, wy + 1, lz);
-                        if (above != id) top_y = 14;
-                    }
-                    for (int f = 0; f < 6; f++) {
-                        int nx = lx + s_face_norm[f][0];
-                        int ny = wy + s_face_norm[f][1];
-                        int nz = lz + s_face_norm[f][2];
-                        BlockId nb = sample_block_fast(&nb_cache, nx, ny, nz);
-                        bool nb_opaque = nb_cache.opaque_lut[(nb < BLOCK_COUNT) ? nb : 0];
-                        if (nb_opaque) continue;
-                        if ((def->fluid || id == BLOCK_GLASS || id == BLOCK_ICE) && nb == id) continue;
-
-                        uint8_t nl = sample_light_fast(&nb_cache, nx, ny, nz);
-                        uint8_t n_sky = light_get_sky(nl);
-                        uint8_t n_blk = light_get_block(nl);
-                        if (def->light_emit > n_blk) n_blk = def->light_emit;
-
-                        uint8_t tile = get_face_tile(def, id, f, meta);
-                        uint8_t shade = (uint8_t)(s_face_dir_shade[f] * 255.0f);
-                        ChunkVertex q[4];
-                        for (int i = 0; i < 4; i++) {
-                            q[i].x = (int16_t)(lx * 16 + s_face_pos[f][i][0]);
-                            q[i].y = (int16_t)(ly * 16 + (s_face_pos[f][i][1] > 0 ? top_y : 0));
-                            q[i].z = (int16_t)(lz * 16 + s_face_pos[f][i][2]);
-                            q[i].u = s_face_uv[f][i][0]; q[i].v = s_face_uv[f][i][1];
-                            q[i].tile = tile; q[i].sky_light = n_sky; q[i].block_light = n_blk;
-                            q[i].shade = shade; q[i].r = tr; q[i].g = tg; q[i].b = tb; q[i].a = alpha;
-                        }
-                        push_quad(s_trans_verts, &trn_verts, MAX_VERTS_PER_PASS, q, false);
-                    }
+                    continue;
                 }
-            }
-        }
-    }
 
-    /* Pass 2: 2D Greedy Meshing for all opaque CUBE faces */
-    for (int f = 0; f < 6; f++) {
-        for (int d = 0; d < 16; d++) {
-            memset(s_greedy_grid, 0, sizeof(s_greedy_grid));
-            for (int v = 0; v < 16; v++) {
-                for (int u = 0; u < 16; u++) {
-                    int lx = (f <= 1 || f >= 4) ? u : d;
-                    int ly = (f <= 1) ? d : v;
-                    int lz = (f <= 1) ? v : (f <= 3) ? u : d;
-                    int wy = y_base + ly;
+                /* Standard CUBE or FLUID */
+                bool is_trans = def->transparent || def->fluid;
+                ChunkVertex *dst_buf = is_trans ? s_trans_verts : s_opaque_verts;
+                int *dst_count = is_trans ? &trn_verts : &opq_verts;
+                uint8_t alpha = (id == BLOCK_WATER) ? 185 : (id == BLOCK_ICE) ? 195 : 255;
 
-                    BlockId id = (BlockId)c->blocks[chunk_idx(lx, wy, lz)];
-                    if (id == BLOCK_AIR) continue;
-                    const BlockDef *def = block_get_def(id);
-                    if (def->shape != RENDER_SHAPE_CUBE || def->transparent || def->fluid) continue;
+                int16_t top_y = 16;
+                if (def->fluid) {
+                    BlockId above = sample_block_fast(&nb_cache, lx, wy + 1, lz);
+                    if (above != id) top_y = 14;
+                }
 
+                for (int f = 0; f < 6; f++) {
                     int nx = lx + s_face_norm[f][0];
                     int ny = wy + s_face_norm[f][1];
                     int nz = lz + s_face_norm[f][2];
-                    BlockId nb = sample_block_fast(&nb_cache, nx, ny, nz);
-                    if (nb_cache.opaque_lut[(nb < BLOCK_COUNT) ? nb : 0]) continue;
 
-                    uint8_t meta = c->meta[chunk_idx(lx, wy, lz)];
-                    BiomeId biome = (BiomeId)c->biomes[(lz << 4) | lx];
-                    uint8_t tr, tg, tb;
-                    get_biome_tint(biome, id, &tr, &tg, &tb);
+                    BlockId nb = sample_block_fast(&nb_cache, nx, ny, nz);
+                    bool nb_opaque = nb_cache.opaque_lut[(nb < BLOCK_COUNT) ? nb : 0];
+                    if (def->fluid) {
+                        if (nb == id || nb_opaque) continue;
+                    } else if (id == BLOCK_GLASS || id == BLOCK_ICE) {
+                        if (nb == id || nb_opaque) continue;
+                    } else if (def->opaque) {
+                        if (nb_opaque) continue;
+                    }
 
                     uint8_t nl = sample_light_fast(&nb_cache, nx, ny, nz);
                     uint8_t n_sky = light_get_sky(nl);
                     uint8_t n_blk = light_get_block(nl);
                     if (def->light_emit > n_blk) n_blk = def->light_emit;
-                    uint8_t tile = get_face_tile(def, id, f, meta);
 
-                    int ao[4] = {3, 3, 3, 3};
-                    if (ao_enabled) {
-                        for (int i = 0; i < 4; i++) {
+                    uint8_t tile = get_face_tile(def, id, f, meta);
+                    ChunkVertex q[4];
+                    int ao_vals[4] = {3, 3, 3, 3};
+
+                    for (int i = 0; i < 4; i++) {
+                        int ao = 3;
+                        if (ao_enabled && !def->fluid) {
                             int ux = s_ao_uv[f][i][0][0], uy = s_ao_uv[f][i][0][1], uz = s_ao_uv[f][i][0][2];
                             int vx2 = s_ao_uv[f][i][1][0], vy2 = s_ao_uv[f][i][1][1], vz2 = s_ao_uv[f][i][1][2];
                             int s1 = is_occluding_ao(&nb_cache, nx + ux, ny + uy, nz + uz);
                             int s2 = is_occluding_ao(&nb_cache, nx + vx2, ny + vy2, nz + vz2);
                             int cr = (s1 && s2) ? 1 : is_occluding_ao(&nb_cache, nx + ux + vx2, ny + uy + vy2, nz + uz + vz2);
-                            ao[i] = (s1 && s2) ? 0 : (3 - (s1 + s2 + cr));
+                            ao = (s1 && s2) ? 0 : (3 - (s1 + s2 + cr));
                         }
+                        ao_vals[i] = ao;
+
+                        q[i].x = (int16_t)(lx * 16 + s_face_pos[f][i][0]);
+                        q[i].y = (int16_t)(ly * 16 + (s_face_pos[f][i][1] > 0 ? top_y : 0));
+                        q[i].z = (int16_t)(lz * 16 + s_face_pos[f][i][2]);
+                        q[i].u = s_face_uv[f][i][0];
+                        q[i].v = s_face_uv[f][i][1];
+                        q[i].tile = tile;
+                        q[i].sky_light = n_sky;
+                        q[i].block_light = n_blk;
+                        q[i].shade = (uint8_t)(s_face_dir_shade[f] * s_ao_curve[ao] * 255.0f);
+                        q[i].r = tr; q[i].g = tg; q[i].b = tb; q[i].a = alpha;
                     }
 
-                    if (ao[0] == ao[1] && ao[1] == ao[2] && ao[2] == ao[3]) {
-                        s_greedy_grid[v][u] = (GreedyCell){
-                            true, tile, n_sky, n_blk,
-                            (uint8_t)(s_face_dir_shade[f] * s_ao_curve[ao[0]] * 255.0f),
-                            tr, tg, tb
-                        };
-                    } else {
-                        /* Non-uniform AO: emit crisp 1x1 quad with diagonal flip */
-                        ChunkVertex q[4];
-                        for (int i = 0; i < 4; i++) {
-                            q[i].x = (int16_t)(lx * 16 + s_face_pos[f][i][0]);
-                            q[i].y = (int16_t)(ly * 16 + s_face_pos[f][i][1]);
-                            q[i].z = (int16_t)(lz * 16 + s_face_pos[f][i][2]);
-                            q[i].u = s_face_uv[f][i][0]; q[i].v = s_face_uv[f][i][1];
-                            q[i].tile = tile; q[i].sky_light = n_sky; q[i].block_light = n_blk;
-                            q[i].shade = (uint8_t)(s_face_dir_shade[f] * s_ao_curve[ao[i]] * 255.0f);
-                            q[i].r = tr; q[i].g = tg; q[i].b = tb; q[i].a = 255;
-                        }
-                        push_quad(s_opaque_verts, &opq_verts, MAX_VERTS_PER_PASS,
-                                  q, (ao[0] + ao[2]) < (ao[1] + ao[3]));
-                    }
-                }
-            }
-
-            /* Merge uniform-AO cells in 2D (capped at 15x15 so uint8_t UV <= 240) */
-            for (int v = 0; v < 16; v++) {
-                for (int u = 0; u < 16; u++) {
-                    if (!s_greedy_grid[v][u].valid) continue;
-                    GreedyCell key = s_greedy_grid[v][u];
-                    int w_run = 1;
-                    while (u + w_run < 16 && w_run < 15 && greedy_eq(&key, &s_greedy_grid[v][u + w_run])) {
-                        w_run++;
-                    }
-                    int h_run = 1;
-                    while (v + h_run < 16 && h_run < 15) {
-                        bool row_ok = true;
-                        for (int k = 0; k < w_run; k++) {
-                            if (!greedy_eq(&key, &s_greedy_grid[v + h_run][u + k])) {
-                                row_ok = false;
-                                break;
-                            }
-                        }
-                        if (!row_ok) break;
-                        h_run++;
-                    }
-                    for (int dy = 0; dy < h_run; dy++) {
-                        for (int dx = 0; dx < w_run; dx++) {
-                            s_greedy_grid[v + dy][u + dx].valid = false;
-                        }
-                    }
-                    emit_greedy_quad(f, d, u, v, w_run, h_run, &key, &opq_verts);
+                    bool flip = (ao_vals[0] + ao_vals[2]) < (ao_vals[1] + ao_vals[3]);
+                    push_quad(dst_buf, dst_count, MAX_VERTS_PER_PASS, q, flip);
                 }
             }
         }

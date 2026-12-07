@@ -50,6 +50,12 @@ extern void entity_render_all(Renderer *r, const GameState *gs, float sky_bright
 #define MAX_2D_VERTS (MAX_2D_QUADS * 6)
 #define MAX_VM_ITEM_VERTS 4096
 
+typedef struct {
+    GLuint prog;
+    GLint u_vp, u_sec_origin, u_atlas;
+    GLint u_sky_bright, u_sky_tint, u_fog_color, u_fog_start, u_fog_end, u_cam_pos;
+} ChunkProg;
+
 struct Renderer {
     int radius;
     bool ao;
@@ -62,11 +68,9 @@ struct Renderer {
     RenderVert3D item_mesh[MAX_VM_ITEM_VERTS];
     int item_mesh_verts;
 
-    /* Chunk shader */
-    GLuint chunk_prog;
-    GLint c_a_pos, c_a_uv, c_a_tile, c_a_light, c_a_shade, c_a_color;
-    GLint c_u_vp, c_u_sec_origin, c_u_atlas;
-    GLint c_u_sky_bright, c_u_sky_tint, c_u_fog_color, c_u_fog_start, c_u_fog_end, c_u_cam_pos;
+    /* Split chunk shaders: opaque (no discard -> Mali Early-Z/FPK) + cutout/translucent */
+    ChunkProg chunk_opaque;
+    ChunkProg chunk_cutout;
 
     /* Basic 3D & 2D shader */
     GLuint basic_prog;
@@ -99,7 +103,7 @@ static GLuint compile_shader(GLenum type, const char *src) {
     return s;
 }
 
-static GLuint link_program(const char *vs_src, const char *fs_src) {
+static GLuint link_program_attribs(const char *vs_src, const char *fs_src, bool bind_chunk_attribs) {
     GLuint vs = compile_shader(GL_VERTEX_SHADER, vs_src);
     GLuint fs = compile_shader(GL_FRAGMENT_SHADER, fs_src);
     if (!vs || !fs) {
@@ -110,6 +114,14 @@ static GLuint link_program(const char *vs_src, const char *fs_src) {
     GLuint prog = glCreateProgram();
     glAttachShader(prog, vs);
     glAttachShader(prog, fs);
+    if (bind_chunk_attribs) {
+        glBindAttribLocation(prog, 0, "a_pos");
+        glBindAttribLocation(prog, 1, "a_uv");
+        glBindAttribLocation(prog, 2, "a_tile");
+        glBindAttribLocation(prog, 3, "a_light");
+        glBindAttribLocation(prog, 4, "a_shade");
+        glBindAttribLocation(prog, 5, "a_color");
+    }
     glLinkProgram(prog);
     glDeleteShader(vs);
     glDeleteShader(fs);
@@ -124,6 +136,12 @@ static GLuint link_program(const char *vs_src, const char *fs_src) {
     }
     return prog;
 }
+
+static GLuint link_program(const char *vs_src, const char *fs_src) {
+    return link_program_attribs(vs_src, fs_src, false);
+}
+
+static void init_chunk_prog(ChunkProg *cp, const char *fs_src);
 
 static const char *CHUNK_VS =
     "#version 100\n"
@@ -141,17 +159,15 @@ static const char *CHUNK_VS =
     "uniform float u_fog_start;\n"
     "uniform float u_fog_end;\n"
     "uniform vec3 u_cam_pos;\n"
-    "varying mediump vec2 v_tile_origin;\n"
-    "varying mediump vec2 v_local_uv;\n"
-    "varying mediump vec4 v_color;\n"
-    "varying mediump float v_fog;\n"
+    "varying mediump vec2 v_uv;\n"
+    "varying lowp vec4 v_color;\n"
+    "varying lowp float v_fog;\n"
     "void main() {\n"
     "    vec3 wpos = u_sec_origin + a_pos * 0.0625;\n"
     "    gl_Position = u_vp * vec4(wpos, 1.0);\n"
     "    float tx = mod(a_tile, 16.0);\n"
     "    float ty = floor(a_tile / 16.0);\n"
-    "    v_tile_origin = vec2(tx, ty) * 0.0625;\n"
-    "    v_local_uv = a_uv * 0.0625;\n"
+    "    v_uv = vec2(tx, ty) * 0.0625 + a_uv * 0.00390625;\n"
     "    float sky = (a_light.x / 15.0) * u_sky_bright;\n"
     "    float blk = a_light.y / 15.0;\n"
     "    vec3 lsky = vec3(sky * 0.96, sky * 0.98, sky) * u_sky_tint;\n"
@@ -163,22 +179,49 @@ static const char *CHUNK_VS =
     "    v_fog = ff * ff;\n"
     "}\n";
 
-static const char *CHUNK_FS =
+/* Opaque fragment shader: ZERO discard, direct texture2D -> Mali-G31 hardware Early-Z / FPK! */
+static const char *CHUNK_OPAQUE_FS =
     "#version 100\n"
     "precision mediump float;\n"
     "uniform sampler2D u_atlas;\n"
-    "uniform vec3 u_fog_color;\n"
-    "varying mediump vec2 v_tile_origin;\n"
-    "varying mediump vec2 v_local_uv;\n"
-    "varying mediump vec4 v_color;\n"
-    "varying mediump float v_fog;\n"
+    "uniform lowp vec3 u_fog_color;\n"
+    "varying mediump vec2 v_uv;\n"
+    "varying lowp vec4 v_color;\n"
+    "varying lowp float v_fog;\n"
     "void main() {\n"
-    "    vec2 uv = v_tile_origin + fract(v_local_uv * 0.9995) * 0.0625;\n"
-    "    vec4 tex = texture2D(u_atlas, uv);\n"
+    "    lowp vec4 tex = texture2D(u_atlas, v_uv);\n"
+    "    lowp vec3 col = mix(tex.rgb * v_color.rgb, u_fog_color, v_fog);\n"
+    "    gl_FragColor = vec4(col, 1.0);\n"
+    "}\n";
+
+/* Cutout/translucent fragment shader: direct texture2D + alpha discard */
+static const char *CHUNK_CUTOUT_FS =
+    "#version 100\n"
+    "precision mediump float;\n"
+    "uniform sampler2D u_atlas;\n"
+    "uniform lowp vec3 u_fog_color;\n"
+    "varying mediump vec2 v_uv;\n"
+    "varying lowp vec4 v_color;\n"
+    "varying lowp float v_fog;\n"
+    "void main() {\n"
+    "    lowp vec4 tex = texture2D(u_atlas, v_uv);\n"
     "    if (tex.a < 0.1) discard;\n"
-    "    vec3 col = mix(tex.rgb * v_color.rgb, u_fog_color, v_fog);\n"
+    "    lowp vec3 col = mix(tex.rgb * v_color.rgb, u_fog_color, v_fog);\n"
     "    gl_FragColor = vec4(col, tex.a * v_color.a);\n"
     "}\n";
+
+static void init_chunk_prog(ChunkProg *cp, const char *fs_src) {
+    cp->prog = link_program_attribs(CHUNK_VS, fs_src, true);
+    cp->u_vp = glGetUniformLocation(cp->prog, "u_vp");
+    cp->u_sec_origin = glGetUniformLocation(cp->prog, "u_sec_origin");
+    cp->u_atlas = glGetUniformLocation(cp->prog, "u_atlas");
+    cp->u_sky_bright = glGetUniformLocation(cp->prog, "u_sky_bright");
+    cp->u_sky_tint = glGetUniformLocation(cp->prog, "u_sky_tint");
+    cp->u_fog_color = glGetUniformLocation(cp->prog, "u_fog_color");
+    cp->u_fog_start = glGetUniformLocation(cp->prog, "u_fog_start");
+    cp->u_fog_end = glGetUniformLocation(cp->prog, "u_fog_end");
+    cp->u_cam_pos = glGetUniformLocation(cp->prog, "u_cam_pos");
+}
 
 static const char *BASIC_VS =
     "#version 100\n"
@@ -337,22 +380,8 @@ Renderer *renderer_create(void) {
                      GL_RGBA, GL_UNSIGNED_BYTE, r->atlas_rgba);
     }
 
-    r->chunk_prog = link_program(CHUNK_VS, CHUNK_FS);
-    r->c_a_pos = glGetAttribLocation(r->chunk_prog, "a_pos");
-    r->c_a_uv = glGetAttribLocation(r->chunk_prog, "a_uv");
-    r->c_a_tile = glGetAttribLocation(r->chunk_prog, "a_tile");
-    r->c_a_light = glGetAttribLocation(r->chunk_prog, "a_light");
-    r->c_a_shade = glGetAttribLocation(r->chunk_prog, "a_shade");
-    r->c_a_color = glGetAttribLocation(r->chunk_prog, "a_color");
-    r->c_u_vp = glGetUniformLocation(r->chunk_prog, "u_vp");
-    r->c_u_sec_origin = glGetUniformLocation(r->chunk_prog, "u_sec_origin");
-    r->c_u_atlas = glGetUniformLocation(r->chunk_prog, "u_atlas");
-    r->c_u_sky_bright = glGetUniformLocation(r->chunk_prog, "u_sky_bright");
-    r->c_u_sky_tint = glGetUniformLocation(r->chunk_prog, "u_sky_tint");
-    r->c_u_fog_color = glGetUniformLocation(r->chunk_prog, "u_fog_color");
-    r->c_u_fog_start = glGetUniformLocation(r->chunk_prog, "u_fog_start");
-    r->c_u_fog_end = glGetUniformLocation(r->chunk_prog, "u_fog_end");
-    r->c_u_cam_pos = glGetUniformLocation(r->chunk_prog, "u_cam_pos");
+    init_chunk_prog(&r->chunk_opaque, CHUNK_OPAQUE_FS);
+    init_chunk_prog(&r->chunk_cutout, CHUNK_CUTOUT_FS);
 
     r->basic_prog = link_program(BASIC_VS, BASIC_FS);
     r->b_a_pos = glGetAttribLocation(r->basic_prog, "a_pos");
@@ -371,7 +400,8 @@ void renderer_destroy(Renderer *r) {
     if (!r) return;
     mesher_shutdown();
     if (r->dyn_vbo) glDeleteBuffers(1, &r->dyn_vbo);
-    if (r->chunk_prog) glDeleteProgram(r->chunk_prog);
+    if (r->chunk_opaque.prog) glDeleteProgram(r->chunk_opaque.prog);
+    if (r->chunk_cutout.prog) glDeleteProgram(r->chunk_cutout.prog);
     if (r->basic_prog) glDeleteProgram(r->basic_prog);
     if (r->atlas_tex) glDeleteTextures(1, &r->atlas_tex);
     free(r->atlas_rgba);
@@ -894,7 +924,51 @@ void renderer_render_world(Renderer *r, GameState *gs) {
         r->stats.chunks_meshed_this_frame++;
     }
 
-    /* 3. Render Chunk Sections (Opaque then Translucent) */
+    /* 3. Collect & Front-to-Back Sort Visible Chunk Sections for Mali-G31 Early-Z */
+    typedef struct {
+        SectionMesh *sm;
+        float ox, oy, oz;
+        float dist_sq;
+    } VisibleSec;
+    VisibleSec vis[512];
+    int vis_cnt = 0;
+
+    for (int i = 0; i < WORLD_MAX_CHUNKS; i++) {
+        Chunk *c = w->chunks[i];
+        if (!c || !c->loaded || !c->render_data) continue;
+        if (abs(c->cx - w->center_cx) > r->radius || abs(c->cz - w->center_cz) > r->radius) continue;
+
+        RenderChunkData *rcd = (RenderChunkData *)c->render_data;
+        float ox = (float)(c->cx * CHUNK_W);
+        float oz = (float)(c->cz * CHUNK_D);
+        float dx = (ox + 8.0f) - r->cam.x;
+        float dz = (oz + 8.0f) - r->cam.z;
+        float d2_xz = dx * dx + dz * dz;
+
+        for (int s = 0; s < CHUNK_SECTIONS; s++) {
+            if (c->section_empty[s]) continue;
+            SectionMesh *sm = &rcd->sections[s];
+            if (!sm->built || (sm->opaque_quads == 0 && sm->trans_quads == 0)) continue;
+            float oy = (float)(s * SECTION_H);
+            if (!aabb_in_frustum(&r->cam, ox, oy, oz, ox + 16.0f, oy + 16.0f, oz + 16.0f)) continue;
+            if (vis_cnt < 512) {
+                float dy = (oy + 8.0f) - r->cam.y;
+                vis[vis_cnt++] = (VisibleSec){sm, ox, oy, oz, d2_xz + dy * dy};
+            }
+        }
+    }
+
+    /* Fast insertion sort ascending by distance (front-to-back for Early-Z rejection) */
+    for (int i = 1; i < vis_cnt; i++) {
+        VisibleSec key = vis[i];
+        int j = i - 1;
+        while (j >= 0 && vis[j].dist_sq > key.dist_sq) {
+            vis[j + 1] = vis[j];
+            j--;
+        }
+        vis[j + 1] = key;
+    }
+
     float fog_end = (float)(r->radius * CHUNK_W);
     float fog_start = fog_end * 0.62f;
     if (p->head_underwater) { fog_start = 2.0f; fog_end = 18.0f; }
@@ -905,28 +979,24 @@ void renderer_render_world(Renderer *r, GameState *gs) {
     glEnable(GL_CULL_FACE);
     glCullFace(GL_BACK);
     glFrontFace(GL_CCW);
-
-    glUseProgram(r->chunk_prog);
-    glUniformMatrix4fv(r->c_u_vp, 1, GL_FALSE, r->cam.vp.m);
-    glUniform1i(r->c_u_atlas, 0);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, r->atlas_tex);
-    glUniform1f(r->c_u_sky_bright, r->sky.sky_brightness);
-    glUniform3fv(r->c_u_sky_tint, 1, r->sky.sky_tint);
-    glUniform3fv(r->c_u_fog_color, 1, r->sky.fog);
-    glUniform1f(r->c_u_fog_start, fog_start);
-    glUniform1f(r->c_u_fog_end, fog_end);
-    glUniform3f(r->c_u_cam_pos, r->cam.x, r->cam.y, r->cam.z);
-
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, mesher_get_quad_ibo());
-    glEnableVertexAttribArray((GLuint)r->c_a_pos);
-    glEnableVertexAttribArray((GLuint)r->c_a_uv);
-    glEnableVertexAttribArray((GLuint)r->c_a_tile);
-    glEnableVertexAttribArray((GLuint)r->c_a_light);
-    glEnableVertexAttribArray((GLuint)r->c_a_shade);
-    glEnableVertexAttribArray((GLuint)r->c_a_color);
+
+    for (GLuint a = 0; a < 6; a++) glEnableVertexAttribArray(a);
 
     for (int pass = 0; pass < 2; pass++) {
+        ChunkProg *cp = (pass == 0) ? &r->chunk_opaque : &r->chunk_cutout;
+        glUseProgram(cp->prog);
+        glUniformMatrix4fv(cp->u_vp, 1, GL_FALSE, r->cam.vp.m);
+        glUniform1i(cp->u_atlas, 0);
+        glUniform1f(cp->u_sky_bright, r->sky.sky_brightness);
+        glUniform3fv(cp->u_sky_tint, 1, r->sky.sky_tint);
+        glUniform3fv(cp->u_fog_color, 1, r->sky.fog);
+        glUniform1f(cp->u_fog_start, fog_start);
+        glUniform1f(cp->u_fog_end, fog_end);
+        glUniform3f(cp->u_cam_pos, r->cam.x, r->cam.y, r->cam.z);
+
         if (pass == 0) {
             glDisable(GL_BLEND);
             glEnable(GL_CULL_FACE);
@@ -936,49 +1006,29 @@ void renderer_render_world(Renderer *r, GameState *gs) {
             glDisable(GL_CULL_FACE);
         }
 
-        for (int i = 0; i < WORLD_MAX_CHUNKS; i++) {
-            Chunk *c = w->chunks[i];
-            if (!c || !c->loaded || !c->render_data) continue;
-            if (abs(c->cx - w->center_cx) > r->radius || abs(c->cz - w->center_cz) > r->radius) continue;
+        for (int i = 0; i < vis_cnt; i++) {
+            const VisibleSec *vs = &vis[i];
+            uint16_t quads = (pass == 0) ? vs->sm->opaque_quads : vs->sm->trans_quads;
+            GLuint vbo = (pass == 0) ? vs->sm->opaque_vbo : vs->sm->trans_vbo;
+            if (quads == 0 || vbo == 0) continue;
 
-            RenderChunkData *rcd = (RenderChunkData *)c->render_data;
-            float ox = (float)(c->cx * CHUNK_W);
-            float oz = (float)(c->cz * CHUNK_D);
+            glUniform3f(cp->u_sec_origin, vs->ox, vs->oy, vs->oz);
+            glBindBuffer(GL_ARRAY_BUFFER, vbo);
+            glVertexAttribPointer(0, 3, GL_SHORT,         GL_FALSE, sizeof(ChunkVertex), (const void *)0);
+            glVertexAttribPointer(1, 2, GL_UNSIGNED_BYTE, GL_FALSE, sizeof(ChunkVertex), (const void *)6);
+            glVertexAttribPointer(2, 1, GL_UNSIGNED_BYTE, GL_FALSE, sizeof(ChunkVertex), (const void *)8);
+            glVertexAttribPointer(3, 2, GL_UNSIGNED_BYTE, GL_FALSE, sizeof(ChunkVertex), (const void *)9);
+            glVertexAttribPointer(4, 1, GL_UNSIGNED_BYTE, GL_TRUE,  sizeof(ChunkVertex), (const void *)11);
+            glVertexAttribPointer(5, 4, GL_UNSIGNED_BYTE, GL_TRUE,  sizeof(ChunkVertex), (const void *)12);
 
-            for (int s = 0; s < CHUNK_SECTIONS; s++) {
-                if (c->section_empty[s]) continue;
-                SectionMesh *sm = &rcd->sections[s];
-                if (!sm->built) continue;
-                uint16_t quads = (pass == 0) ? sm->opaque_quads : sm->trans_quads;
-                GLuint vbo = (pass == 0) ? sm->opaque_vbo : sm->trans_vbo;
-                if (quads == 0 || vbo == 0) continue;
-
-                float oy = (float)(s * SECTION_H);
-                if (!aabb_in_frustum(&r->cam, ox, oy, oz, ox + 16.0f, oy + 16.0f, oz + 16.0f)) continue;
-
-                glUniform3f(r->c_u_sec_origin, ox, oy, oz);
-                glBindBuffer(GL_ARRAY_BUFFER, vbo);
-                glVertexAttribPointer((GLuint)r->c_a_pos,   3, GL_SHORT,         GL_FALSE, sizeof(ChunkVertex), (const void *)0);
-                glVertexAttribPointer((GLuint)r->c_a_uv,    2, GL_UNSIGNED_BYTE, GL_FALSE, sizeof(ChunkVertex), (const void *)6);
-                glVertexAttribPointer((GLuint)r->c_a_tile,  1, GL_UNSIGNED_BYTE, GL_FALSE, sizeof(ChunkVertex), (const void *)8);
-                glVertexAttribPointer((GLuint)r->c_a_light, 2, GL_UNSIGNED_BYTE, GL_FALSE, sizeof(ChunkVertex), (const void *)9);
-                glVertexAttribPointer((GLuint)r->c_a_shade, 1, GL_UNSIGNED_BYTE, GL_TRUE,  sizeof(ChunkVertex), (const void *)11);
-                glVertexAttribPointer((GLuint)r->c_a_color, 4, GL_UNSIGNED_BYTE, GL_TRUE,  sizeof(ChunkVertex), (const void *)12);
-
-                glDrawElements(GL_TRIANGLES, quads * 6, GL_UNSIGNED_SHORT, 0);
-                if (pass == 0) r->stats.sections_drawn++;
-                r->stats.draw_calls++;
-                r->stats.triangles_drawn += quads * 2;
-            }
+            glDrawElements(GL_TRIANGLES, quads * 6, GL_UNSIGNED_SHORT, 0);
+            if (pass == 0) r->stats.sections_drawn++;
+            r->stats.draw_calls++;
+            r->stats.triangles_drawn += quads * 2;
         }
     }
 
-    glDisableVertexAttribArray((GLuint)r->c_a_pos);
-    glDisableVertexAttribArray((GLuint)r->c_a_uv);
-    glDisableVertexAttribArray((GLuint)r->c_a_tile);
-    glDisableVertexAttribArray((GLuint)r->c_a_light);
-    glDisableVertexAttribArray((GLuint)r->c_a_shade);
-    glDisableVertexAttribArray((GLuint)r->c_a_color);
+    for (GLuint a = 0; a < 6; a++) glDisableVertexAttribArray(a);
     glBindBuffer(GL_ARRAY_BUFFER, 0);
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
     glEnable(GL_CULL_FACE);
