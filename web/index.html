@@ -1,0 +1,244 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Camada Zero — Play in Browser (unkernel)</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0d1117;
+      --panel: #161b22;
+      --border: #30363d;
+      --text: #e6edf3;
+      --muted: #8b949e;
+      --accent: #3fb950;
+      --warn: #d29922;
+      --err: #f85149;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background: var(--bg);
+      color: var(--text);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding: 20px 16px 40px;
+      gap: 16px;
+    }
+    header {
+      width: 100%;
+      max-width: 800px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 8px;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 12px;
+    }
+    h1 {
+      margin: 0;
+      font-size: 1.4rem;
+      letter-spacing: 0.04em;
+    }
+    .subtitle {
+      color: var(--muted);
+      font-size: 0.85rem;
+    }
+    .links {
+      display: flex;
+      gap: 12px;
+      font-size: 0.85rem;
+    }
+    a { color: #58a6ff; text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    .stage {
+      position: relative;
+      width: 100%;
+      max-width: 640px;
+      aspect-ratio: 4 / 3;
+      background: #000;
+      border: 2px solid var(--border);
+      border-radius: 6px;
+      overflow: hidden;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    canvas {
+      width: 100%;
+      height: 100%;
+      image-rendering: pixelated;
+      cursor: crosshair;
+      display: block;
+    }
+    .overlay {
+      position: absolute;
+      inset: 0;
+      background: rgba(13, 17, 23, 0.88);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 12px;
+      padding: 24px;
+      text-align: center;
+    }
+    .overlay.hidden { display: none; }
+    .btn {
+      background: var(--accent);
+      color: #0d1117;
+      border: 0;
+      border-radius: 5px;
+      padding: 10px 18px;
+      font: inherit;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .btn.secondary {
+      background: var(--panel);
+      color: var(--text);
+      border: 1px solid var(--border);
+    }
+    .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+    .toolbar {
+      width: 100%;
+      max-width: 640px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .toolbar-group { display: flex; gap: 8px; flex-wrap: wrap; }
+    .status {
+      font-size: 0.82rem;
+      color: var(--muted);
+    }
+    .status.ok { color: var(--accent); }
+    .status.warn { color: var(--warn); }
+    .status.err { color: var(--err); }
+    .controls {
+      width: 100%;
+      max-width: 640px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 12px 16px;
+      font-size: 0.82rem;
+      line-height: 1.5;
+    }
+    .controls h2 {
+      margin: 0 0 8px;
+      font-size: 0.92rem;
+    }
+    .touch-pad {
+      width: 100%;
+      max-width: 640px;
+      display: flex;
+      justify-content: space-between;
+      gap: 12px;
+      user-select: none;
+    }
+    .touch-cluster {
+      display: grid;
+      grid-template-columns: repeat(3, 46px);
+      gap: 6px;
+    }
+    .touch-btn {
+      height: 42px;
+      background: var(--panel);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      font: inherit;
+      font-size: 0.78rem;
+      font-weight: 700;
+      cursor: pointer;
+      touch-action: none;
+    }
+    .touch-btn:active { background: #262c36; }
+    .touch-actions {
+      display: grid;
+      grid-template-columns: repeat(2, 68px);
+      gap: 6px;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>CAMADA ZERO</h1>
+      <div class="subtitle">Native C11 voxel sandbox running in-browser via <code>pithings/unkernel</code> (Linux + aarch64 in Wasm)</div>
+    </div>
+    <div class="links">
+      <a href="https://github.com/luis-ota/camada-zero" target="_blank" rel="noreferrer">GitHub</a>
+      <a href="https://github.com/luis-ota/camada-zero/releases" target="_blank" rel="noreferrer">R36S Releases</a>
+      <a href="https://github.com/pithings/unkernel" target="_blank" rel="noreferrer">unkernel</a>
+    </div>
+  </header>
+
+  <div class="stage">
+    <canvas id="screen" width="640" height="480"></canvas>
+    <div id="overlay" class="overlay">
+      <div id="overlay-title">Ready to boot Linux + Camada Zero in your browser (~10 MB)</div>
+      <div id="overlay-msg" class="status">No server required. Runs locally in WebAssembly.</div>
+      <div style="display:flex;gap:10px;flex-wrap:wrap;justify-content:center;">
+        <button id="btn-play" class="btn">Play Camada Zero</button>
+        <button id="btn-demo" class="btn secondary">Run Autodemo</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="toolbar">
+    <div class="toolbar-group">
+      <button id="btn-sound" class="btn secondary" disabled>Sound: On</button>
+      <button id="btn-fullscreen" class="btn secondary">Fullscreen</button>
+      <button id="btn-pointer" class="btn secondary" disabled>Lock Mouse</button>
+    </div>
+    <div id="status-line" class="status">Idle</div>
+  </div>
+
+  <div class="touch-pad" aria-label="On-screen controls">
+    <div class="touch-cluster">
+      <span></span>
+      <button class="touch-btn" data-key="KeyW">W</button>
+      <span></span>
+      <button class="touch-btn" data-key="KeyA">A</button>
+      <button class="touch-btn" data-key="KeyS">S</button>
+      <button class="touch-btn" data-key="KeyD">D</button>
+    </div>
+    <div class="touch-actions">
+      <button class="touch-btn" data-key="Space">Jump</button>
+      <button class="touch-btn" data-key="KeyX">Break</button>
+      <button class="touch-btn" data-key="KeyC">Place</button>
+      <button class="touch-btn" data-key="KeyE">Next</button>
+      <button class="touch-btn" data-key="Tab">Inv</button>
+      <button class="touch-btn" data-key="Escape">Pause</button>
+    </div>
+  </div>
+
+  <section class="controls">
+    <h2>Controls</h2>
+    <div>
+      <strong>Move:</strong> W A S D &nbsp;|&nbsp;
+      <strong>Look:</strong> Click canvas (Mouse Lock) or I / J / K / L &nbsp;|&nbsp;
+      <strong>Jump / Confirm:</strong> Space / Enter<br />
+      <strong>Sprint / Cancel:</strong> Left Shift &nbsp;|&nbsp;
+      <strong>Sneak:</strong> Left Ctrl &nbsp;|&nbsp;
+      <strong>Break / Attack:</strong> Left Click or X &nbsp;|&nbsp;
+      <strong>Place / Use:</strong> Right Click or C<br />
+      <strong>Hotbar:</strong> Q / E or Scroll &nbsp;|&nbsp;
+      <strong>Inventory:</strong> Tab &nbsp;|&nbsp;
+      <strong>Pause:</strong> Esc &nbsp;|&nbsp;
+      <strong>Menus:</strong> Arrow keys + Space/Shift
+    </div>
+  </section>
+
+  <script type="module" src="/src/main.ts"></script>
+</body>
+</html>

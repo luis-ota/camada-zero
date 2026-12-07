@@ -1,0 +1,891 @@
+#include "core/render_api.h"
+#include "core/game.h"
+#include <GLES2/gl2.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+
+typedef struct {
+    float x, y, z;
+    float u, v;
+    uint8_t r, g, b, a;
+} RenderVert3D;
+
+typedef struct {
+    GLuint opaque_vbo;
+    GLuint trans_vbo;
+    uint16_t opaque_quads;
+    uint16_t trans_quads;
+    bool built;
+} SectionMesh;
+
+typedef struct {
+    SectionMesh sections[CHUNK_SECTIONS];
+} RenderChunkData;
+
+typedef struct {
+    float horizon[3];
+    float zenith[3];
+    float fog[3];
+    float sky_brightness;
+    float sky_tint[3];
+    float star_alpha;
+} SkyColors;
+
+/* External module functions (mesher.c, sky.c, entity_render.c) */
+extern void mesher_init(void);
+extern void mesher_shutdown(void);
+extern GLuint mesher_get_quad_ibo(void);
+extern void mesher_build_section(const World *w, Chunk *c, int sec_y, bool ao_enabled);
+extern void mesher_free_chunk_data(Chunk *c);
+
+extern void sky_compute_colors(float tod, SkyColors *out);
+extern void sky_render(Renderer *r, const Camera *cam, const SkyColors *sc,
+                       float time_of_day, float total_time);
+
+extern void entity_render_all(Renderer *r, const GameState *gs, float sky_brightness);
+
+#define MAX_2D_QUADS 2048
+#define MAX_2D_VERTS (MAX_2D_QUADS * 6)
+
+struct Renderer {
+    int radius;
+    bool ao;
+    float res_scale;
+    GLuint atlas_tex;
+
+    /* Chunk shader */
+    GLuint chunk_prog;
+    GLint c_a_pos, c_a_uv, c_a_tile, c_a_light, c_a_shade, c_a_color;
+    GLint c_u_vp, c_u_sec_origin, c_u_atlas;
+    GLint c_u_sky_bright, c_u_sky_tint, c_u_fog_color, c_u_fog_start, c_u_fog_end, c_u_cam_pos;
+
+    /* Basic 3D & 2D shader */
+    GLuint basic_prog;
+    GLint b_a_pos, b_a_uv, b_a_color;
+    GLint b_u_mvp, b_u_atlas;
+
+    GLuint dyn_vbo;
+    RenderVert3D ui_verts[MAX_2D_VERTS];
+    int ui_vert_count;
+    bool in_2d;
+
+    Camera cam;
+    SkyColors sky;
+    RenderStats stats;
+};
+
+static GLuint compile_shader(GLenum type, const char *src) {
+    GLuint s = glCreateShader(type);
+    glShaderSource(s, 1, &src, NULL);
+    glCompileShader(s);
+    GLint ok = 0;
+    glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
+    if (!ok) {
+        char log[512];
+        glGetShaderInfoLog(s, sizeof(log), NULL, log);
+        fprintf(stderr, "[Renderer] Shader compile error: %s\n", log);
+        glDeleteShader(s);
+        return 0;
+    }
+    return s;
+}
+
+static GLuint link_program(const char *vs_src, const char *fs_src) {
+    GLuint vs = compile_shader(GL_VERTEX_SHADER, vs_src);
+    GLuint fs = compile_shader(GL_FRAGMENT_SHADER, fs_src);
+    if (!vs || !fs) {
+        if (vs) glDeleteShader(vs);
+        if (fs) glDeleteShader(fs);
+        return 0;
+    }
+    GLuint prog = glCreateProgram();
+    glAttachShader(prog, vs);
+    glAttachShader(prog, fs);
+    glLinkProgram(prog);
+    glDeleteShader(vs);
+    glDeleteShader(fs);
+    GLint ok = 0;
+    glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+    if (!ok) {
+        char log[512];
+        glGetProgramInfoLog(prog, sizeof(log), NULL, log);
+        fprintf(stderr, "[Renderer] Program link error: %s\n", log);
+        glDeleteProgram(prog);
+        return 0;
+    }
+    return prog;
+}
+
+static const char *CHUNK_VS =
+    "#version 100\n"
+    "precision highp float;\n"
+    "attribute vec3 a_pos;\n"
+    "attribute vec2 a_uv;\n"
+    "attribute float a_tile;\n"
+    "attribute vec2 a_light;\n"
+    "attribute float a_shade;\n"
+    "attribute vec4 a_color;\n"
+    "uniform mat4 u_vp;\n"
+    "uniform vec3 u_sec_origin;\n"
+    "uniform float u_sky_bright;\n"
+    "uniform vec3 u_sky_tint;\n"
+    "uniform float u_fog_start;\n"
+    "uniform float u_fog_end;\n"
+    "uniform vec3 u_cam_pos;\n"
+    "varying mediump vec2 v_uv;\n"
+    "varying mediump vec4 v_color;\n"
+    "varying mediump float v_fog;\n"
+    "void main() {\n"
+    "    vec3 wpos = u_sec_origin + a_pos * 0.0625;\n"
+    "    gl_Position = u_vp * vec4(wpos, 1.0);\n"
+    "    float tx = mod(a_tile, 16.0);\n"
+    "    float ty = floor(a_tile / 16.0);\n"
+    "    v_uv = vec2(tx, ty) * 0.0625 + a_uv * 0.00390625;\n"
+    "    float sky = (a_light.x / 15.0) * u_sky_bright;\n"
+    "    float blk = a_light.y / 15.0;\n"
+    "    vec3 lsky = vec3(sky * 0.96, sky * 0.98, sky) * u_sky_tint;\n"
+    "    vec3 lblk = vec3(blk * 1.0, blk * 0.78, blk * 0.45);\n"
+    "    vec3 light_rgb = max(max(lsky, lblk), vec3(0.065));\n"
+    "    v_color = vec4(a_color.rgb * light_rgb * a_shade, a_color.a);\n"
+    "    float dist = length(wpos - u_cam_pos);\n"
+    "    v_fog = clamp((dist - u_fog_start) / max(u_fog_end - u_fog_start, 1.0), 0.0, 1.0);\n"
+    "}\n";
+
+static const char *CHUNK_FS =
+    "#version 100\n"
+    "precision mediump float;\n"
+    "uniform sampler2D u_atlas;\n"
+    "uniform vec3 u_fog_color;\n"
+    "varying mediump vec2 v_uv;\n"
+    "varying mediump vec4 v_color;\n"
+    "varying mediump float v_fog;\n"
+    "void main() {\n"
+    "    vec4 tex = texture2D(u_atlas, v_uv);\n"
+    "    if (tex.a < 0.1) discard;\n"
+    "    vec3 col = mix(tex.rgb * v_color.rgb, u_fog_color, v_fog);\n"
+    "    gl_FragColor = vec4(col, tex.a * v_color.a);\n"
+    "}\n";
+
+static const char *BASIC_VS =
+    "#version 100\n"
+    "precision highp float;\n"
+    "attribute vec3 a_pos;\n"
+    "attribute vec2 a_uv;\n"
+    "attribute vec4 a_color;\n"
+    "uniform mat4 u_mvp;\n"
+    "varying vec2 v_uv;\n"
+    "varying vec4 v_color;\n"
+    "void main() {\n"
+    "    gl_Position = u_mvp * vec4(a_pos, 1.0);\n"
+    "    v_uv = a_uv;\n"
+    "    v_color = a_color;\n"
+    "}\n";
+
+static const char *BASIC_FS =
+    "#version 100\n"
+    "precision mediump float;\n"
+    "uniform sampler2D u_atlas;\n"
+    "varying vec2 v_uv;\n"
+    "varying vec4 v_color;\n"
+    "void main() {\n"
+    "    vec4 tex = texture2D(u_atlas, v_uv);\n"
+    "    if (tex.a < 0.05) discard;\n"
+    "    gl_FragColor = tex * v_color;\n"
+    "}\n";
+
+static void mat4_identity(Mat4 *m) {
+    memset(m, 0, sizeof(*m));
+    m->m[0] = m->m[5] = m->m[10] = m->m[15] = 1.0f;
+}
+
+static void mat4_mul(Mat4 *out, const Mat4 *a, const Mat4 *b) {
+    Mat4 r;
+    for (int c = 0; c < 4; c++) {
+        for (int row = 0; row < 4; row++) {
+            r.m[c * 4 + row] =
+                a->m[0 * 4 + row] * b->m[c * 4 + 0] +
+                a->m[1 * 4 + row] * b->m[c * 4 + 1] +
+                a->m[2 * 4 + row] * b->m[c * 4 + 2] +
+                a->m[3 * 4 + row] * b->m[c * 4 + 3];
+        }
+    }
+    *out = r;
+}
+
+static void mat4_perspective(Mat4 *out, float fov_deg, float aspect, float znear, float zfar) {
+    float f = 1.0f / tanf(fov_deg * (float)M_PI / 360.0f);
+    memset(out, 0, sizeof(*out));
+    out->m[0] = f / aspect;
+    out->m[5] = f;
+    out->m[10] = (zfar + znear) / (znear - zfar);
+    out->m[11] = -1.0f;
+    out->m[14] = (2.0f * zfar * znear) / (znear - zfar);
+}
+
+static void mat4_ortho(Mat4 *out, float l, float r, float b, float t, float n, float f) {
+    memset(out, 0, sizeof(*out));
+    out->m[0] = 2.0f / (r - l);
+    out->m[5] = 2.0f / (t - b);
+    out->m[10] = -2.0f / (f - n);
+    out->m[12] = -(r + l) / (r - l);
+    out->m[13] = -(t + b) / (t - b);
+    out->m[14] = -(f + n) / (f - n);
+    out->m[15] = 1.0f;
+}
+
+static void mat4_look_dir(Mat4 *out, Vec3 eye, Vec3 fwd, Vec3 up) {
+    Vec3 f = fwd;
+    float fl = vec3_len(f);
+    if (fl > 1e-6f) f = vec3_scale(f, 1.0f / fl);
+
+    /* s = normalize(f x up) */
+    Vec3 s = {
+        f.y * up.z - f.z * up.y,
+        f.z * up.x - f.x * up.z,
+        f.x * up.y - f.y * up.x
+    };
+    float sl = vec3_len(s);
+    if (sl > 1e-6f) s = vec3_scale(s, 1.0f / sl);
+
+    /* u = s x f */
+    Vec3 u = {
+        s.y * f.z - s.z * f.y,
+        s.z * f.x - s.x * f.z,
+        s.x * f.y - s.y * f.x
+    };
+
+    mat4_identity(out);
+    out->m[0] = s.x;  out->m[4] = s.y;  out->m[8]  = s.z;
+    out->m[1] = u.x;  out->m[5] = u.y;  out->m[9]  = u.z;
+    out->m[2] = -f.x; out->m[6] = -f.y; out->m[10] = -f.z;
+    out->m[12] = -vec3_dot(s, eye);
+    out->m[13] = -vec3_dot(u, eye);
+    out->m[14] = vec3_dot(f, eye);
+}
+
+static void extract_frustum(Camera *cam) {
+    const float *m = cam->vp.m;
+    /* Left, Right, Bottom, Top, Near, Far */
+    for (int i = 0; i < 4; i++) {
+        cam->frustum[0][i] = m[i * 4 + 3] + m[i * 4 + 0];
+        cam->frustum[1][i] = m[i * 4 + 3] - m[i * 4 + 0];
+        cam->frustum[2][i] = m[i * 4 + 3] + m[i * 4 + 1];
+        cam->frustum[3][i] = m[i * 4 + 3] - m[i * 4 + 1];
+        cam->frustum[4][i] = m[i * 4 + 3] + m[i * 4 + 2];
+        cam->frustum[5][i] = m[i * 4 + 3] - m[i * 4 + 2];
+    }
+    for (int p = 0; p < 6; p++) {
+        float len = sqrtf(cam->frustum[p][0] * cam->frustum[p][0] +
+                          cam->frustum[p][1] * cam->frustum[p][1] +
+                          cam->frustum[p][2] * cam->frustum[p][2]);
+        if (len > 1e-6f) {
+            cam->frustum[p][0] /= len;
+            cam->frustum[p][1] /= len;
+            cam->frustum[p][2] /= len;
+            cam->frustum[p][3] /= len;
+        }
+    }
+}
+
+static bool aabb_in_frustum(const Camera *cam, float min_x, float min_y, float min_z,
+                            float max_x, float max_y, float max_z) {
+    for (int p = 0; p < 6; p++) {
+        float px = (cam->frustum[p][0] >= 0.0f) ? max_x : min_x;
+        float py = (cam->frustum[p][1] >= 0.0f) ? max_y : min_y;
+        float pz = (cam->frustum[p][2] >= 0.0f) ? max_z : min_z;
+        if (cam->frustum[p][0] * px + cam->frustum[p][1] * py +
+            cam->frustum[p][2] * pz + cam->frustum[p][3] < 0.0f) {
+            return false;
+        }
+    }
+    return true;
+}
+
+Renderer *renderer_create(void) {
+    Renderer *r = (Renderer *)calloc(1, sizeof(Renderer));
+    if (!r) return NULL;
+    r->radius = 4;
+    r->ao = true;
+    r->res_scale = 1.0f;
+
+    /* Generate and upload 256x256 crisp pixel-art atlas */
+    uint8_t *rgba = (uint8_t *)malloc(ATLAS_W * ATLAS_H * 4);
+    if (rgba) {
+        atlas_generate_rgba(rgba);
+        glGenTextures(1, &r->atlas_tex);
+        glBindTexture(GL_TEXTURE_2D, r->atlas_tex);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, ATLAS_W, ATLAS_H, 0,
+                     GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+        free(rgba);
+    }
+
+    r->chunk_prog = link_program(CHUNK_VS, CHUNK_FS);
+    r->c_a_pos = glGetAttribLocation(r->chunk_prog, "a_pos");
+    r->c_a_uv = glGetAttribLocation(r->chunk_prog, "a_uv");
+    r->c_a_tile = glGetAttribLocation(r->chunk_prog, "a_tile");
+    r->c_a_light = glGetAttribLocation(r->chunk_prog, "a_light");
+    r->c_a_shade = glGetAttribLocation(r->chunk_prog, "a_shade");
+    r->c_a_color = glGetAttribLocation(r->chunk_prog, "a_color");
+    r->c_u_vp = glGetUniformLocation(r->chunk_prog, "u_vp");
+    r->c_u_sec_origin = glGetUniformLocation(r->chunk_prog, "u_sec_origin");
+    r->c_u_atlas = glGetUniformLocation(r->chunk_prog, "u_atlas");
+    r->c_u_sky_bright = glGetUniformLocation(r->chunk_prog, "u_sky_bright");
+    r->c_u_sky_tint = glGetUniformLocation(r->chunk_prog, "u_sky_tint");
+    r->c_u_fog_color = glGetUniformLocation(r->chunk_prog, "u_fog_color");
+    r->c_u_fog_start = glGetUniformLocation(r->chunk_prog, "u_fog_start");
+    r->c_u_fog_end = glGetUniformLocation(r->chunk_prog, "u_fog_end");
+    r->c_u_cam_pos = glGetUniformLocation(r->chunk_prog, "u_cam_pos");
+
+    r->basic_prog = link_program(BASIC_VS, BASIC_FS);
+    r->b_a_pos = glGetAttribLocation(r->basic_prog, "a_pos");
+    r->b_a_uv = glGetAttribLocation(r->basic_prog, "a_uv");
+    r->b_a_color = glGetAttribLocation(r->basic_prog, "a_color");
+    r->b_u_mvp = glGetUniformLocation(r->basic_prog, "u_mvp");
+    r->b_u_atlas = glGetUniformLocation(r->basic_prog, "u_atlas");
+
+    glGenBuffers(1, &r->dyn_vbo);
+    mesher_init();
+
+    return r;
+}
+
+void renderer_destroy(Renderer *r) {
+    if (!r) return;
+    mesher_shutdown();
+    if (r->dyn_vbo) glDeleteBuffers(1, &r->dyn_vbo);
+    if (r->chunk_prog) glDeleteProgram(r->chunk_prog);
+    if (r->basic_prog) glDeleteProgram(r->basic_prog);
+    if (r->atlas_tex) glDeleteTextures(1, &r->atlas_tex);
+    free(r);
+}
+
+void renderer_set_render_distance(Renderer *r, int radius_chunks) {
+    if (r) r->radius = cz_clampi(radius_chunks, 2, MAX_RENDER_RADIUS);
+}
+
+void renderer_set_ao(Renderer *r, bool enabled) {
+    if (r) r->ao = enabled;
+}
+
+void renderer_set_resolution_scale(Renderer *r, float scale) {
+    if (r) r->res_scale = cz_clampf(scale, 0.5f, 1.0f);
+}
+
+void renderer_free_chunk_data(Renderer *r, Chunk *c) {
+    (void)r;
+    mesher_free_chunk_data(c);
+}
+
+RenderStats renderer_get_stats(const Renderer *r) {
+    return r ? r->stats : (RenderStats){0};
+}
+
+uint32_t renderer_get_atlas_tex(const Renderer *r) {
+    return r ? (uint32_t)r->atlas_tex : 0;
+}
+
+void renderer_draw_3d_tris(Renderer *r, const RenderVert3D *verts, int vert_count) {
+    if (!r || !verts || vert_count <= 0) return;
+    glUseProgram(r->basic_prog);
+    glUniformMatrix4fv(r->b_u_mvp, 1, GL_FALSE, r->cam.vp.m);
+    glUniform1i(r->b_u_atlas, 0);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, r->atlas_tex);
+
+    glBindBuffer(GL_ARRAY_BUFFER, r->dyn_vbo);
+    glBufferData(GL_ARRAY_BUFFER, vert_count * (GLsizeiptr)sizeof(RenderVert3D), verts, GL_STREAM_DRAW);
+
+    glEnableVertexAttribArray((GLuint)r->b_a_pos);
+    glEnableVertexAttribArray((GLuint)r->b_a_uv);
+    glEnableVertexAttribArray((GLuint)r->b_a_color);
+    glVertexAttribPointer((GLuint)r->b_a_pos, 3, GL_FLOAT, GL_FALSE, sizeof(RenderVert3D), (const void *)0);
+    glVertexAttribPointer((GLuint)r->b_a_uv, 2, GL_FLOAT, GL_FALSE, sizeof(RenderVert3D), (const void *)12);
+    glVertexAttribPointer((GLuint)r->b_a_color, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(RenderVert3D), (const void *)20);
+
+    glDrawArrays(GL_TRIANGLES, 0, vert_count);
+    r->stats.draw_calls++;
+    r->stats.triangles_drawn += vert_count / 3;
+
+    glDisableVertexAttribArray((GLuint)r->b_a_pos);
+    glDisableVertexAttribArray((GLuint)r->b_a_uv);
+    glDisableVertexAttribArray((GLuint)r->b_a_color);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+}
+
+static void draw_block_wireframe(Renderer *r, int32_t bx, int32_t by, int32_t bz) {
+    float x0 = (float)bx - 0.004f, y0 = (float)by - 0.004f, z0 = (float)bz - 0.004f;
+    float x1 = (float)bx + 1.004f, y1 = (float)by + 1.004f, z1 = (float)bz + 1.004f;
+    uint8_t cr = 20, cg = 20, cb = 20, ca = 220;
+    float uv = 0.03125f;
+    RenderVert3D lines[24] = {
+        {x0,y0,z0,uv,uv,cr,cg,cb,ca},{x1,y0,z0,uv,uv,cr,cg,cb,ca},
+        {x1,y0,z0,uv,uv,cr,cg,cb,ca},{x1,y0,z1,uv,uv,cr,cg,cb,ca},
+        {x1,y0,z1,uv,uv,cr,cg,cb,ca},{x0,y0,z1,uv,uv,cr,cg,cb,ca},
+        {x0,y0,z1,uv,uv,cr,cg,cb,ca},{x0,y0,z0,uv,uv,cr,cg,cb,ca},
+
+        {x0,y1,z0,uv,uv,cr,cg,cb,ca},{x1,y1,z0,uv,uv,cr,cg,cb,ca},
+        {x1,y1,z0,uv,uv,cr,cg,cb,ca},{x1,y1,z1,uv,uv,cr,cg,cb,ca},
+        {x1,y1,z1,uv,uv,cr,cg,cb,ca},{x0,y1,z1,uv,uv,cr,cg,cb,ca},
+        {x0,y1,z1,uv,uv,cr,cg,cb,ca},{x0,y1,z0,uv,uv,cr,cg,cb,ca},
+
+        {x0,y0,z0,uv,uv,cr,cg,cb,ca},{x0,y1,z0,uv,uv,cr,cg,cb,ca},
+        {x1,y0,z0,uv,uv,cr,cg,cb,ca},{x1,y1,z0,uv,uv,cr,cg,cb,ca},
+        {x1,y0,z1,uv,uv,cr,cg,cb,ca},{x1,y1,z1,uv,uv,cr,cg,cb,ca},
+        {x0,y0,z1,uv,uv,cr,cg,cb,ca},{x0,y1,z1,uv,uv,cr,cg,cb,ca}
+    };
+
+    glUseProgram(r->basic_prog);
+    glUniformMatrix4fv(r->b_u_mvp, 1, GL_FALSE, r->cam.vp.m);
+    glUniform1i(r->b_u_atlas, 0);
+    glBindTexture(GL_TEXTURE_2D, r->atlas_tex);
+    glBindBuffer(GL_ARRAY_BUFFER, r->dyn_vbo);
+    glBufferData(GL_ARRAY_BUFFER, sizeof(lines), lines, GL_STREAM_DRAW);
+    glEnableVertexAttribArray((GLuint)r->b_a_pos);
+    glEnableVertexAttribArray((GLuint)r->b_a_uv);
+    glEnableVertexAttribArray((GLuint)r->b_a_color);
+    glVertexAttribPointer((GLuint)r->b_a_pos, 3, GL_FLOAT, GL_FALSE, sizeof(RenderVert3D), (const void *)0);
+    glVertexAttribPointer((GLuint)r->b_a_uv, 2, GL_FLOAT, GL_FALSE, sizeof(RenderVert3D), (const void *)12);
+    glVertexAttribPointer((GLuint)r->b_a_color, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(RenderVert3D), (const void *)20);
+    glLineWidth(2.0f);
+    glDrawArrays(GL_LINES, 0, 24);
+    glDisableVertexAttribArray((GLuint)r->b_a_pos);
+    glDisableVertexAttribArray((GLuint)r->b_a_uv);
+    glDisableVertexAttribArray((GLuint)r->b_a_color);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+}
+
+static void draw_crack_overlay(Renderer *r, int32_t bx, int32_t by, int32_t bz, float progress) {
+    int stage = cz_clampi((int)(progress * 10.0f), 0, 9);
+    uint8_t tile = (uint8_t)(80 + stage);
+    float u0 = (float)(tile % ATLAS_COLS) * 0.0625f;
+    float v0 = (float)(tile / ATLAS_COLS) * 0.0625f;
+    float u1 = u0 + 0.0625f;
+    float v1 = v0 + 0.0625f;
+
+    float x0 = (float)bx - 0.005f, y0 = (float)by - 0.005f, z0 = (float)bz - 0.005f;
+    float x1 = (float)bx + 1.005f, y1 = (float)by + 1.005f, z1 = (float)bz + 1.005f;
+
+    float xs[2] = {x0, x1}, ys[2] = {y0, y1}, zs[2] = {z0, z1};
+    static const int f[6][4][3] = {
+        {{0,1,0},{0,1,1},{1,1,1},{1,1,0}},
+        {{0,0,0},{1,0,0},{1,0,1},{0,0,1}},
+        {{1,0,1},{1,0,0},{1,1,0},{1,1,1}},
+        {{0,0,0},{0,0,1},{0,1,1},{0,1,0}},
+        {{0,0,1},{1,0,1},{1,1,1},{0,1,1}},
+        {{1,0,0},{0,0,0},{0,1,0},{1,1,0}}
+    };
+    RenderVert3D verts[36];
+    int idx = 0;
+    for (int side = 0; side < 6; side++) {
+        RenderVert3D q[4];
+        for (int i = 0; i < 4; i++) {
+            float u = (i == 0 || i == 3) ? u0 : u1;
+            float v = (i >= 2) ? v0 : v1;
+            q[i] = (RenderVert3D){
+                xs[f[side][i][0]], ys[f[side][i][1]], zs[f[side][i][2]],
+                u, v, 255, 255, 255, 210
+            };
+        }
+        verts[idx++] = q[0]; verts[idx++] = q[1]; verts[idx++] = q[2];
+        verts[idx++] = q[0]; verts[idx++] = q[2]; verts[idx++] = q[3];
+    }
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    renderer_draw_3d_tris(r, verts, 36);
+}
+
+static void draw_held_item(Renderer *r, const GameState *gs) {
+    const Player *p = &gs->player;
+    const ItemStack *held = &p->inv.slots[p->inv.selected_hotbar];
+    bool is_empty = (held->id == ITEM_NONE || held->count == 0);
+    const ItemDef *idef = is_empty ? NULL : item_get_def(held->id);
+    bool is_block = (!is_empty && idef->places_block != BLOCK_AIR);
+
+    uint8_t tile_top = 0, tile_side = 0, tile_bot = 0;
+    if (!is_empty) {
+        if (is_block) {
+            const BlockDef *bdef = block_get_def(idef->places_block);
+            tile_top = bdef->tile_top;
+            tile_side = bdef->tile_side;
+            tile_bot = bdef->tile_bottom;
+        } else {
+            tile_side = idef->icon_tile;
+        }
+    }
+
+    float bob_x = cosf(p->step_dist * 1.5f) * 0.018f;
+    float bob_y = fabsf(sinf(p->step_dist * 1.5f)) * -0.025f;
+    float swing = (p->swing_timer > 0.0f) ? sinf(p->swing_timer * (float)M_PI * 3.5f) : 0.0f;
+
+    Mat4 proj;
+    mat4_perspective(&proj, 60.0f, (float)CZ_SCREEN_W / (float)CZ_SCREEN_H, 0.05f, 10.0f);
+    r->cam.vp = proj;
+
+    glClear(GL_DEPTH_BUFFER_BIT);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+
+    if (is_empty || is_block) {
+        /* 3D voxel arm (compact forearm) or 3D mini-block in bottom-right */
+        float sx = is_empty ? 0.11f : 0.13f;
+        float sy = is_empty ? 0.11f : 0.13f;
+        float sz = is_empty ? 0.36f : 0.13f;
+        float ox = (is_empty ? 0.42f : 0.40f) + bob_x - swing * 0.18f;
+        float oy = (is_empty ? -0.38f : -0.34f) + bob_y - swing * 0.14f;
+        float oz = -0.68f - swing * 0.16f;
+
+        float ry = is_empty ? -0.45f : -0.65f;
+        float rx = (is_empty ? 0.38f : 0.25f) + swing * 0.65f;
+        float cy = cosf(ry), siny = sinf(ry);
+        float cx = cosf(rx), sinx = sinf(rx);
+
+        float xs[2] = {-sx, sx}, ys[2] = {-sy, sy}, zs[2] = {-sz, sz};
+        static const int f[6][4][3] = {
+            {{0,1,0},{0,1,1},{1,1,1},{1,1,0}},
+            {{0,0,0},{1,0,0},{1,0,1},{0,0,1}},
+            {{1,0,1},{1,0,0},{1,1,0},{1,1,1}},
+            {{0,0,0},{0,0,1},{0,1,1},{0,1,0}},
+            {{0,0,1},{1,0,1},{1,1,1},{0,1,1}},
+            {{1,0,0},{0,0,0},{0,1,0},{1,1,0}}
+        };
+        static const float fshade[6] = {1.0f, 0.58f, 0.76f, 0.76f, 0.88f, 0.88f};
+        uint8_t br = is_empty ? 228 : 255;
+        uint8_t bg = is_empty ? 176 : 255;
+        uint8_t bb = is_empty ? 142 : 255;
+
+        RenderVert3D verts[36];
+        int idx = 0;
+        for (int side = 0; side < 6; side++) {
+            uint8_t t = is_empty ? 0 : ((side == 0) ? tile_top : (side == 1) ? tile_bot : tile_side);
+            float u0 = 0.03125f, v0 = 0.03125f, u1 = 0.03125f, v1 = 0.03125f;
+            if (t != 0) {
+                u0 = (float)(t % ATLAS_COLS) * 0.0625f;
+                v0 = (float)(t / ATLAS_COLS) * 0.0625f;
+                u1 = u0 + 0.0625f; v1 = v0 + 0.0625f;
+            }
+            uint8_t cr = (uint8_t)((float)br * fshade[side]);
+            uint8_t cg = (uint8_t)((float)bg * fshade[side]);
+            uint8_t cb = (uint8_t)((float)bb * fshade[side]);
+            RenderVert3D q[4];
+            for (int i = 0; i < 4; i++) {
+                float lx = xs[f[side][i][0]];
+                float ly = ys[f[side][i][1]];
+                float lz = zs[f[side][i][2]];
+                /* Rotate X then Y */
+                float y1 = ly * cx - lz * sinx;
+                float z1 = ly * sinx + lz * cx;
+                float x2 = lx * cy + z1 * siny;
+                float z2 = -lx * siny + z1 * cy;
+                float u = (i == 0 || i == 3) ? u0 : u1;
+                float v = (i >= 2) ? v0 : v1;
+                q[i] = (RenderVert3D){ox + x2, oy + y1, oz + z2, u, v, cr, cg, cb, 255};
+            }
+            verts[idx++] = q[0]; verts[idx++] = q[1]; verts[idx++] = q[2];
+            verts[idx++] = q[0]; verts[idx++] = q[2]; verts[idx++] = q[3];
+        }
+        glEnable(GL_CULL_FACE);
+        renderer_draw_3d_tris(r, verts, 36);
+    } else {
+        /* Compact 2D tool/item sprite in bottom-right */
+        float x0 = 0.34f + bob_x - swing * 0.25f;
+        float y0 = -0.38f + bob_y - swing * 0.18f;
+        float z0 = -0.72f - swing * 0.12f;
+        float w = 0.22f, h = 0.22f;
+        float u0 = (float)(tile_side % ATLAS_COLS) * 0.0625f;
+        float v0 = (float)(tile_side / ATLAS_COLS) * 0.0625f;
+        float u1 = u0 + 0.0625f, v1 = v0 + 0.0625f;
+        RenderVert3D quad[6] = {
+            {x0,     y0,     z0, u0, v1, 255, 255, 255, 255},
+            {x0 + w, y0,     z0, u1, v1, 255, 255, 255, 255},
+            {x0 + w, y0 + h, z0, u1, v0, 255, 255, 255, 255},
+            {x0,     y0,     z0, u0, v1, 255, 255, 255, 255},
+            {x0 + w, y0 + h, z0, u1, v0, 255, 255, 255, 255},
+            {x0,     y0 + h, z0, u0, v0, 255, 255, 255, 255}
+        };
+        glDisable(GL_CULL_FACE);
+        renderer_draw_3d_tris(r, quad, 6);
+        glEnable(GL_CULL_FACE);
+    }
+}
+
+void renderer_begin_frame(Renderer *r, GameState *gs) {
+    if (!r) return;
+    memset(&r->stats, 0, sizeof(r->stats));
+
+    glViewport(0, 0, CZ_SCREEN_W, CZ_SCREEN_H);
+
+    if (gs && gs->world) {
+        sky_compute_colors(gs->world->time_of_day, &r->sky);
+        if (gs->player.head_underwater) {
+            r->sky.fog[0] = 0.08f; r->sky.fog[1] = 0.22f; r->sky.fog[2] = 0.55f;
+        } else if (gs->player.in_lava) {
+            r->sky.fog[0] = 0.85f; r->sky.fog[1] = 0.28f; r->sky.fog[2] = 0.05f;
+        }
+        glClearColor(r->sky.horizon[0], r->sky.horizon[1], r->sky.horizon[2], 1.0f);
+    } else {
+        glClearColor(0.10f, 0.14f, 0.22f, 1.0f);
+    }
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+}
+
+void renderer_render_world(Renderer *r, GameState *gs) {
+    if (!r || !gs || !gs->world) return;
+    World *w = gs->world;
+    Player *p = &gs->player;
+
+    /* Setup camera */
+    r->cam.x = p->x;
+    r->cam.y = p->y + p->eye_height;
+    r->cam.z = p->z;
+    r->cam.yaw = p->yaw;
+    r->cam.pitch = p->pitch;
+    r->cam.fov_deg = p->sprinting ? 75.0f : 70.0f;
+
+    Vec3 fwd = {
+        sinf(p->yaw) * cosf(p->pitch),
+        sinf(p->pitch),
+        -cosf(p->yaw) * cosf(p->pitch)
+    };
+    mat4_perspective(&r->cam.proj, r->cam.fov_deg,
+                     (float)CZ_SCREEN_W / (float)CZ_SCREEN_H, 0.12f, 160.0f);
+    mat4_look_dir(&r->cam.view, (Vec3){r->cam.x, r->cam.y, r->cam.z}, fwd, (Vec3){0, 1, 0});
+    mat4_mul(&r->cam.vp, &r->cam.proj, &r->cam.view);
+    extract_frustum(&r->cam);
+
+    /* 1. Sky */
+    sky_render(r, &r->cam, &r->sky, w->time_of_day, gs->total_time);
+
+    /* 2. Budgeted chunk section meshing (max 1/frame during gameplay for locked 60 FPS) */
+    const int max_mesh_budget = (gs->total_time < 1.0f) ? 2 : 1;
+    for (int b = 0; b < max_mesh_budget; b++) {
+        Chunk *best_c = NULL;
+        int best_sec = -1;
+        float best_dist_sq = 1e30f;
+
+        for (int i = 0; i < WORLD_MAX_CHUNKS; i++) {
+            Chunk *c = w->chunks[i];
+            if (!c || !c->loaded || !c->generated) continue;
+            if (c->light_dirty) {
+                lighting_compute_chunk(w, c);
+            }
+            float cx_mid = (float)(c->cx * CHUNK_W + 8);
+            float cz_mid = (float)(c->cz * CHUNK_D + 8);
+            float dx = cx_mid - p->x, dz = cz_mid - p->z;
+            float d2 = dx * dx + dz * dz;
+            for (int s = 0; s < CHUNK_SECTIONS; s++) {
+                if (c->section_dirty[s]) {
+                    if (d2 < best_dist_sq) {
+                        best_dist_sq = d2;
+                        best_c = c;
+                        best_sec = s;
+                    }
+                    break;
+                }
+            }
+        }
+        if (!best_c) break;
+        mesher_build_section(w, best_c, best_sec, r->ao);
+        r->stats.chunks_meshed_this_frame++;
+    }
+
+    /* 3. Render Chunk Sections (Opaque then Translucent) */
+    float fog_end = (float)(r->radius * CHUNK_W);
+    float fog_start = fog_end * 0.62f;
+    if (p->head_underwater) { fog_start = 2.0f; fog_end = 18.0f; }
+    else if (p->in_lava) { fog_start = 1.0f; fog_end = 6.0f; }
+
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_LESS);
+    glEnable(GL_CULL_FACE);
+    glCullFace(GL_BACK);
+    glFrontFace(GL_CCW);
+
+    glUseProgram(r->chunk_prog);
+    glUniformMatrix4fv(r->c_u_vp, 1, GL_FALSE, r->cam.vp.m);
+    glUniform1i(r->c_u_atlas, 0);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, r->atlas_tex);
+    glUniform1f(r->c_u_sky_bright, r->sky.sky_brightness);
+    glUniform3fv(r->c_u_sky_tint, 1, r->sky.sky_tint);
+    glUniform3fv(r->c_u_fog_color, 1, r->sky.fog);
+    glUniform1f(r->c_u_fog_start, fog_start);
+    glUniform1f(r->c_u_fog_end, fog_end);
+    glUniform3f(r->c_u_cam_pos, r->cam.x, r->cam.y, r->cam.z);
+
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, mesher_get_quad_ibo());
+    glEnableVertexAttribArray((GLuint)r->c_a_pos);
+    glEnableVertexAttribArray((GLuint)r->c_a_uv);
+    glEnableVertexAttribArray((GLuint)r->c_a_tile);
+    glEnableVertexAttribArray((GLuint)r->c_a_light);
+    glEnableVertexAttribArray((GLuint)r->c_a_shade);
+    glEnableVertexAttribArray((GLuint)r->c_a_color);
+
+    for (int pass = 0; pass < 2; pass++) {
+        if (pass == 0) {
+            glDisable(GL_BLEND);
+            glEnable(GL_CULL_FACE);
+        } else {
+            glEnable(GL_BLEND);
+            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+            glDisable(GL_CULL_FACE);
+        }
+
+        for (int i = 0; i < WORLD_MAX_CHUNKS; i++) {
+            Chunk *c = w->chunks[i];
+            if (!c || !c->loaded || !c->render_data) continue;
+            if (abs(c->cx - w->center_cx) > r->radius || abs(c->cz - w->center_cz) > r->radius) continue;
+
+            RenderChunkData *rcd = (RenderChunkData *)c->render_data;
+            float ox = (float)(c->cx * CHUNK_W);
+            float oz = (float)(c->cz * CHUNK_D);
+
+            for (int s = 0; s < CHUNK_SECTIONS; s++) {
+                if (c->section_empty[s]) continue;
+                SectionMesh *sm = &rcd->sections[s];
+                if (!sm->built) continue;
+                uint16_t quads = (pass == 0) ? sm->opaque_quads : sm->trans_quads;
+                GLuint vbo = (pass == 0) ? sm->opaque_vbo : sm->trans_vbo;
+                if (quads == 0 || vbo == 0) continue;
+
+                float oy = (float)(s * SECTION_H);
+                if (!aabb_in_frustum(&r->cam, ox, oy, oz, ox + 16.0f, oy + 16.0f, oz + 16.0f)) continue;
+
+                glUniform3f(r->c_u_sec_origin, ox, oy, oz);
+                glBindBuffer(GL_ARRAY_BUFFER, vbo);
+                glVertexAttribPointer((GLuint)r->c_a_pos,   3, GL_SHORT,         GL_FALSE, sizeof(ChunkVertex), (const void *)0);
+                glVertexAttribPointer((GLuint)r->c_a_uv,    2, GL_UNSIGNED_BYTE, GL_FALSE, sizeof(ChunkVertex), (const void *)6);
+                glVertexAttribPointer((GLuint)r->c_a_tile,  1, GL_UNSIGNED_BYTE, GL_FALSE, sizeof(ChunkVertex), (const void *)8);
+                glVertexAttribPointer((GLuint)r->c_a_light, 2, GL_UNSIGNED_BYTE, GL_FALSE, sizeof(ChunkVertex), (const void *)9);
+                glVertexAttribPointer((GLuint)r->c_a_shade, 1, GL_UNSIGNED_BYTE, GL_TRUE,  sizeof(ChunkVertex), (const void *)11);
+                glVertexAttribPointer((GLuint)r->c_a_color, 4, GL_UNSIGNED_BYTE, GL_TRUE,  sizeof(ChunkVertex), (const void *)12);
+
+                glDrawElements(GL_TRIANGLES, quads * 6, GL_UNSIGNED_SHORT, 0);
+                if (pass == 0) r->stats.sections_drawn++;
+                r->stats.draw_calls++;
+                r->stats.triangles_drawn += quads * 2;
+            }
+        }
+    }
+
+    glDisableVertexAttribArray((GLuint)r->c_a_pos);
+    glDisableVertexAttribArray((GLuint)r->c_a_uv);
+    glDisableVertexAttribArray((GLuint)r->c_a_tile);
+    glDisableVertexAttribArray((GLuint)r->c_a_light);
+    glDisableVertexAttribArray((GLuint)r->c_a_shade);
+    glDisableVertexAttribArray((GLuint)r->c_a_color);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+    glEnable(GL_CULL_FACE);
+
+    /* 4. Entities, Dropped Items, Projectiles, Primed TNT, Particles */
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    entity_render_all(r, gs, r->sky.sky_brightness);
+
+    /* 5. Block Selection Wireframe & Breaking Crack Overlay */
+    if (p->target.hit) {
+        draw_block_wireframe(r, p->target.bx, p->target.by, p->target.bz);
+        if (p->breaking && p->break_progress > 0.0f) {
+            draw_crack_overlay(r, p->target.bx, p->target.by, p->target.bz, p->break_progress);
+        }
+    }
+
+    /* 6. First-person Held Item / Hand */
+    draw_held_item(r, gs);
+}
+
+void renderer_end_frame(Renderer *r) {
+    (void)r;
+}
+
+/* ==================== 2D UI Batch Renderer ==================== */
+
+static void flush_2d(Renderer *r) {
+    if (!r || r->ui_vert_count == 0) return;
+
+    Mat4 ortho;
+    mat4_ortho(&ortho, 0.0f, (float)CZ_SCREEN_W, (float)CZ_SCREEN_H, 0.0f, -1.0f, 1.0f);
+
+    glUseProgram(r->basic_prog);
+    glUniformMatrix4fv(r->b_u_mvp, 1, GL_FALSE, ortho.m);
+    glUniform1i(r->b_u_atlas, 0);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, r->atlas_tex);
+
+    glBindBuffer(GL_ARRAY_BUFFER, r->dyn_vbo);
+    glBufferData(GL_ARRAY_BUFFER, r->ui_vert_count * (GLsizeiptr)sizeof(RenderVert3D),
+                 r->ui_verts, GL_STREAM_DRAW);
+
+    glEnableVertexAttribArray((GLuint)r->b_a_pos);
+    glEnableVertexAttribArray((GLuint)r->b_a_uv);
+    glEnableVertexAttribArray((GLuint)r->b_a_color);
+    glVertexAttribPointer((GLuint)r->b_a_pos, 3, GL_FLOAT, GL_FALSE, sizeof(RenderVert3D), (const void *)0);
+    glVertexAttribPointer((GLuint)r->b_a_uv, 2, GL_FLOAT, GL_FALSE, sizeof(RenderVert3D), (const void *)12);
+    glVertexAttribPointer((GLuint)r->b_a_color, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(RenderVert3D), (const void *)20);
+
+    glDrawArrays(GL_TRIANGLES, 0, r->ui_vert_count);
+    r->stats.draw_calls++;
+    r->ui_vert_count = 0;
+
+    glDisableVertexAttribArray((GLuint)r->b_a_pos);
+    glDisableVertexAttribArray((GLuint)r->b_a_uv);
+    glDisableVertexAttribArray((GLuint)r->b_a_color);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+}
+
+void renderer_begin_2d(Renderer *r) {
+    if (!r) return;
+    r->in_2d = true;
+    r->ui_vert_count = 0;
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_CULL_FACE);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+}
+
+void renderer_draw_rect(Renderer *r, float x, float y, float w, float h,
+                        uint8_t cr, uint8_t cg, uint8_t cb, uint8_t ca) {
+    if (!r || !r->in_2d) return;
+    if (r->ui_vert_count + 6 > MAX_2D_VERTS) flush_2d(r);
+    float uv = 0.03125f; /* Solid white tile 0 */
+    RenderVert3D *v = &r->ui_verts[r->ui_vert_count];
+    v[0] = (RenderVert3D){x,     y,     0, uv, uv, cr, cg, cb, ca};
+    v[1] = (RenderVert3D){x + w, y,     0, uv, uv, cr, cg, cb, ca};
+    v[2] = (RenderVert3D){x + w, y + h, 0, uv, uv, cr, cg, cb, ca};
+    v[3] = (RenderVert3D){x,     y,     0, uv, uv, cr, cg, cb, ca};
+    v[4] = (RenderVert3D){x + w, y + h, 0, uv, uv, cr, cg, cb, ca};
+    v[5] = (RenderVert3D){x,     y + h, 0, uv, uv, cr, cg, cb, ca};
+    r->ui_vert_count += 6;
+}
+
+void renderer_draw_atlas_tile(Renderer *r, float x, float y, float w, float h, uint8_t tile,
+                              uint8_t tint_r, uint8_t tint_g, uint8_t tint_b, uint8_t tint_a) {
+    if (!r || !r->in_2d) return;
+    if (r->ui_vert_count + 6 > MAX_2D_VERTS) flush_2d(r);
+    float u0 = (float)(tile % ATLAS_COLS) * 0.0625f;
+    float v0 = (float)(tile / ATLAS_COLS) * 0.0625f;
+    float u1 = u0 + 0.0625f;
+    float v1 = v0 + 0.0625f;
+    RenderVert3D *v = &r->ui_verts[r->ui_vert_count];
+    v[0] = (RenderVert3D){x,     y,     0, u0, v0, tint_r, tint_g, tint_b, tint_a};
+    v[1] = (RenderVert3D){x + w, y,     0, u1, v0, tint_r, tint_g, tint_b, tint_a};
+    v[2] = (RenderVert3D){x + w, y + h, 0, u1, v1, tint_r, tint_g, tint_b, tint_a};
+    v[3] = (RenderVert3D){x,     y,     0, u0, v0, tint_r, tint_g, tint_b, tint_a};
+    v[4] = (RenderVert3D){x + w, y + h, 0, u1, v1, tint_r, tint_g, tint_b, tint_a};
+    v[5] = (RenderVert3D){x,     y + h, 0, u0, v1, tint_r, tint_g, tint_b, tint_a};
+    r->ui_vert_count += 6;
+}
+
+void renderer_end_2d(Renderer *r) {
+    if (!r || !r->in_2d) return;
+    flush_2d(r);
+    r->in_2d = false;
+    glEnable(GL_DEPTH_TEST);
+    glEnable(GL_CULL_FACE);
+}

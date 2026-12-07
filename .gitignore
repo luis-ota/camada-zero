@@ -1,0 +1,20 @@
+# Native build artifacts
+native/build/
+native/camada-zero
+native/camada-zero-r36s
+native/camada-zero-unkernel
+*.o
+*.a
+
+# R36S cross-compile sysroot (generated/pulled locally)
+tools/r36s-sysroot/
+
+# Web / GitHub Pages build artifacts
+web/node_modules/
+web/dist/
+web/public/camada-zero-unkernel
+
+# OS & editor files
+.DS_Store
+*.swp
+*.swo

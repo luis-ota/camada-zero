@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  native-host:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install SDL2 and GLES2 dev packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libsdl2-dev libgles2-mesa-dev
+      - name: Build host binary
+        run: make -C native host
+
+  unkernel-and-web:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.14.0
+      - uses: oven-sh/setup-bun@v2
+      - name: Build static aarch64-linux-musl binary
+        run: make -C native unkernel ZIG_CC="zig cc"
+      - name: Typecheck and build web app
+        run: |
+          mkdir -p web/public
+          cp native/camada-zero-unkernel web/public/camada-zero-unkernel
+          cd web
+          bun install --frozen-lockfile || bun install
+          bunx tsc --noEmit
+          bun run build
