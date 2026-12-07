@@ -278,83 +278,83 @@ static void paint_wool(uint8_t *rgba, int tile, uint32_t seed, int r, int g, int
 
 static void paint_tool_icon(uint8_t *rgba, int tile, int kind,
                             uint8_t hr, uint8_t hg, uint8_t hb) {
-    /* 3 shades of head material + dark outline + 3 shades of wooden handle */
+    /* 3 shades of head material + crisp dark outline + sleek warm wooden handle */
     PalEntry pal[8] = {
         {'O', clamp_u8(hr / 3), clamp_u8(hg / 3), clamp_u8(hb / 3), 255},           /* Head dark outline */
         {'D', clamp_u8((int)hr - 36), clamp_u8((int)hg - 36), clamp_u8((int)hb - 36), 255}, /* Head shade */
         {'M', hr, hg, hb, 255},                                                     /* Head mid */
-        {'L', clamp_u8((int)hr + 42), clamp_u8((int)hg + 42), clamp_u8((int)hb + 42), 255}, /* Head specular */
-        {'k', 64, 42, 20, 255},                                                     /* Handle outline */
-        {'w', 118, 82, 42, 255},                                                    /* Handle mid */
-        {'h', 152, 112, 62, 255},                                                   /* Handle light */
-        {'g', 92, 92, 98, 255}                                                      /* Guard metal */
+        {'L', clamp_u8((int)hr + 46), clamp_u8((int)hg + 46), clamp_u8((int)hb + 46), 255}, /* Head specular */
+        {'k', 74, 48, 22, 255},                                                     /* Handle dark wood */
+        {'w', 132, 92, 46, 255},                                                    /* Handle mid wood */
+        {'h', 168, 124, 68, 255},                                                   /* Handle highlight */
+        {'g', 96, 98, 106, 255}                                                     /* Guard metal */
     };
 
     if (kind == 0) {
-        /* Pickaxe */
+        /* Crisp symmetrical Minecraft Pickaxe */
         static const char *spr[16] = {
             "................",
             ".....OOOOOO.....",
-            "....OLLMMLOO....",
-            "...OLMMOOOMMO...",
-            "...OOD...OOMO...",
-            ".........kMOO...",
-            "........khkMO...",
-            ".......khk.MO...",
-            "......khk..OO...",
-            ".....khk...OO...",
-            "....khk.........",
-            "...khk..........",
-            "..khk...........",
+            "....OLLLLMMO....",
+            "...OLMDOOOMMO...",
+            "...OOD...OkMMO..",
+            "..........hwMO..",
+            ".........hwOMO..",
+            "........hwO.MO..",
+            ".......hwO..MO..",
+            "......hwO...DO..",
+            ".....hwO....OO..",
+            "....hwO.........",
+            "...hwO..........",
+            "..hwO...........",
             "..wk............",
-            "..k.............",
             "................"
         };
         paint_sprite(rgba, tile, spr, pal, 8);
     } else if (kind == 1) {
-        /* Curved Minecraft Axe */
+        /* Sharp angular Minecraft Axe (flat back, curved gleaming blade on one side, under-notch) */
         static const char *spr[16] = {
             "................",
-            ".......OOOO.....",
-            "......OLMMOO....",
-            ".....OLMMMMO....",
-            ".....OMMMMkO....",
-            ".....ODMMkhk....",
-            "......OOkhkk....",
-            ".......khk......",
-            "......khk.......",
-            ".....khk........",
-            "....khk.........",
-            "...khk..........",
-            "..khk...........",
+            "........OOOO....",
+            ".......OLLMOO...",
+            "......OLLMMMO...",
+            ".....OLMMMDMO...",
+            ".....OLMMOhwO...",
+            ".....ODDOhwO....",
+            "......OOhwO.....",
+            ".......hwO......",
+            "......hwO.......",
+            ".....hwO........",
+            "....hwO.........",
+            "...hwO..........",
+            "..hwO...........",
             "..wk............",
-            "..k.............",
             "................"
         };
         paint_sprite(rgba, tile, spr, pal, 8);
     } else if (kind == 2) {
-        /* Shovel */
+        /* Crisp Shovel */
         static const char *spr[16] = {
             "................",
             "..........OOOO..",
-            ".........OLMMO..",
+            ".........OLLMO..",
             "........OLMMMO..",
             "........OMMMDO..",
-            "........kMMDO...",
-            ".......khkOO....",
-            "......khk.......",
-            ".....khk........",
-            "....khk.........",
-            "...khk..........",
-            "..khk...........",
+            "........hwMDO...",
+            ".......hwkOO....",
+            "......hwO.......",
+            ".....hwO........",
+            "....hwO.........",
+            "...hwO..........",
+            "..hwO...........",
             "..wk............",
-            "..k.............",
+            "................",
             "................",
             "................"
         };
         paint_sprite(rgba, tile, spr, pal, 8);
     } else if (kind == 3) {
-        /* Sword */
+        /* Crisp Sword */
         static const char *spr[16] = {
             "................",
             "............OOO.",
@@ -367,30 +367,30 @@ static void paint_tool_icon(uint8_t *rgba, int tile, int kind,
             "..OO.OLMDO......",
             "..OggLMDO.......",
             "...OggDO........",
-            "...khggO........",
-            "..khk.OO........",
+            "...hwggO........",
+            "..hwO.OO........",
             "..wk............",
-            "..k.............",
+            "................",
             "................"
         };
         paint_sprite(rgba, tile, spr, pal, 8);
     } else {
-        /* Hoe */
+        /* Crisp Hoe */
         static const char *spr[16] = {
             "................",
             "......OOOOOO....",
-            ".....OLMMMMOO...",
+            ".....OLLMMLOO...",
             ".....ODDDOMkO...",
-            ".........khk....",
-            "........khk.....",
-            ".......khk......",
-            "......khk.......",
-            ".....khk........",
-            "....khk.........",
-            "...khk..........",
-            "..khk...........",
+            ".........hwO....",
+            "........hwO.....",
+            ".......hwO......",
+            "......hwO.......",
+            ".....hwO........",
+            "....hwO.........",
+            "...hwO..........",
+            "..hwO...........",
             "..wk............",
-            "..k.............",
+            "................",
             "................",
             "................"
         };

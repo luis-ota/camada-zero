@@ -288,10 +288,19 @@ void player_update(GameState *gs, float dt) {
         str_in /= in_len;
     }
 
-    bool moving_fwd = fwd_in > 0.2f;
+    bool moving_fwd = fwd_in > 0.25f;
     bool can_sprint = !sneak_held && moving_fwd && !p->in_water && !p->in_lava &&
                       (gs->mode == GAMEMODE_CREATIVE || p->hunger > 6.0f);
-    p->sprinting = can_sprint && in->down[ACT_B];
+    if (in->pressed[ACT_B]) {
+        if (p->sprinting) {
+            p->sprinting = false;
+        } else if (can_sprint) {
+            p->sprinting = true;
+        }
+    }
+    if (!can_sprint) {
+        p->sprinting = false;
+    }
 
     /* Fluid & ladder checks */
     AABB body_box = player_make_aabb(p->x, p->y, p->z, height);
@@ -372,6 +381,7 @@ void player_update(GameState *gs, float dt) {
     float dx = p->vx * dt;
     float dy = p->vy * dt;
     float dz = p->vz * dt;
+    bool hit_wall = false;
 
     /* Sneak edge guard on X */
     if (sneak_held && p->on_ground && !p->flying) {
@@ -392,9 +402,11 @@ void player_update(GameState *gs, float dt) {
             p->y += 0.55f;
         } else {
             p->vx = 0.0f;
+            hit_wall = true;
         }
     } else {
         p->vx = 0.0f;
+        hit_wall = true;
     }
 
     /* Sneak edge guard on Z */
@@ -415,9 +427,15 @@ void player_update(GameState *gs, float dt) {
             p->y += 0.55f;
         } else {
             p->vz = 0.0f;
+            hit_wall = true;
         }
     } else {
         p->vz = 0.0f;
+        hit_wall = true;
+    }
+
+    if (hit_wall && (p->vx * p->vx + p->vz * p->vz) < 0.04f) {
+        p->sprinting = false;
     }
 
     /* Y axis */

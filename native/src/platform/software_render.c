@@ -7,9 +7,10 @@
 extern uint32_t *unkernel_fb_backbuffer(void);
 extern void entity_render_all(Renderer *r, const GameState *gs, float sky_brightness);
 
-/* 160x120 = exact 4x4 upscale to 640x480 (zero divisions, 16x fewer rays than 640x480) */
-#define SW_W 160
-#define SW_H 120
+/* 128x96 = exact 5x5 upscale to 640x480 (12,288 rays/frame, zero divisions) */
+#define SW_W 128
+#define SW_H 96
+#define SW_SCALE 5
 
 struct Renderer {
     uint8_t atlas_rgba[ATLAS_W * ATLAS_H * 4];
@@ -51,7 +52,7 @@ Renderer *renderer_create(void) {
     Renderer *r = (Renderer *)calloc(1, sizeof(Renderer));
     if (!r) return NULL;
     atlas_generate_rgba(r->atlas_rgba);
-    r->render_distance = 3;
+    r->render_distance = 2;
     r->ao_enabled = true;
     r->res_scale = 1.0f;
     return r;
@@ -62,7 +63,7 @@ void renderer_destroy(Renderer *r) {
 }
 
 void renderer_set_render_distance(Renderer *r, int radius_chunks) {
-    if (r) r->render_distance = cz_clampi(radius_chunks, 2, 6);
+    if (r) r->render_distance = cz_clampi(radius_chunks, 2, 3);
 }
 
 void renderer_set_ao(Renderer *r, bool enabled) {
@@ -94,7 +95,6 @@ uint32_t renderer_get_atlas_tex(const Renderer *r) {
 static void compute_sky_colors(float tod, int *zen_r, int *zen_g, int *zen_b,
                                int *hor_r, int *hor_g, int *hor_b,
                                float *sun_bright) {
-    /* tod: 0.0=dawn, 0.25=noon, 0.5=dusk, 0.75=midnight */
     float angle = tod * 2.0f * (float)M_PI;
     float sun_h = sinf(angle);
     float day = cz_clampf((sun_h + 0.2f) / 0.5f, 0.0f, 1.0f);
@@ -115,7 +115,11 @@ void renderer_begin_frame(Renderer *r, GameState *gs) {
     if (!r) return;
     memset(&r->stats, 0, sizeof(r->stats));
 
-    /* Skip full 640x480 clear when world renderer will overwrite every pixel */
+    /* Keep chunk streaming lightweight on unkernel Wasm CPU */
+    if (gs && gs->settings.render_distance > 2) {
+        gs->settings.render_distance = 2;
+    }
+
     if (gs && gs->world && gs->ui.screen != SCREEN_TITLE && gs->ui.screen != SCREEN_NEW_WORLD) {
         return;
     }
@@ -145,67 +149,64 @@ static void draw_first_person_hand(Renderer *r, const GameState *gs) {
 
     float speed = sqrtf(p->vx * p->vx + p->vz * p->vz);
     float bob_amp = p->on_ground ? cz_clampf(speed * 0.15f, 0.0f, 1.0f) : 0.0f;
-    float bob_x = cosf(gs->total_time * 7.0f) * 8.0f * bob_amp;
-    float bob_y = fabsf(sinf(gs->total_time * 7.0f)) * 10.0f * bob_amp;
+    float bob_x = cosf(gs->total_time * 7.0f) * 7.0f * bob_amp;
+    float bob_y = fabsf(sinf(gs->total_time * 7.0f)) * 9.0f * bob_amp;
 
     float swing = 0.0f;
     if (p->swing_timer > 0.0f) {
         swing = sinf(p->swing_timer * (float)M_PI);
     }
 
-    int base_x = 470 + (int)bob_x - (int)(swing * 46.0f);
-    int base_y = 335 + (int)bob_y + (int)(swing * 28.0f);
+    int base_x = 486 + (int)bob_x - (int)(swing * 44.0f);
+    int base_y = 350 + (int)bob_y + (int)(swing * 26.0f);
 
-    /* Forearm (tilted 3D voxel block with top/front/side shading) */
+    /* Forearm (tilted 3D voxel block with top/front/side shading + teal cuff) */
     uint32_t skin_top   = pack_xrgb(228, 182, 144);
     uint32_t skin_front = pack_xrgb(206, 158, 120);
     uint32_t skin_side  = pack_xrgb(176, 128, 94);
     uint32_t sleeve_top = pack_xrgb(46, 158, 174);
     uint32_t sleeve_sd  = pack_xrgb(32, 118, 134);
 
-    for (int row = 0; row < 155; row++) {
+    for (int row = 0; row < 140; row++) {
         int y = base_y + row;
         if (y < 0 || y >= CZ_SCREEN_H) continue;
-        int slant = (row * 52) / 155;
+        int slant = (row * 44) / 140;
         int x_start = base_x + slant;
-        bool is_sleeve = (row > 92);
+        bool is_sleeve = (row > 82);
         uint32_t c_side = is_sleeve ? sleeve_sd : skin_side;
         uint32_t c_main = is_sleeve ? sleeve_top : skin_front;
         uint32_t c_top  = is_sleeve ? sleeve_top : skin_top;
 
         uint32_t *dst = &fb[y * CZ_SCREEN_W];
-        int w_side = 18;
-        int w_main = 62;
+        int w_side = 16;
+        int w_main = 54;
         for (int dx = 0; dx < w_side; dx++) {
             int x = x_start + dx;
             if (x >= 0 && x < CZ_SCREEN_W) dst[x] = c_side;
         }
         for (int dx = w_side; dx < w_side + w_main; dx++) {
             int x = x_start + dx;
-            if (x >= 0 && x < CZ_SCREEN_W) dst[x] = (row < 14) ? c_top : c_main;
+            if (x >= 0 && x < CZ_SCREEN_W) dst[x] = (row < 12) ? c_top : c_main;
         }
     }
 
-    /* Held item or 3D block gripped in hand */
     ItemStack held = p->inv.slots[p->inv.selected_hotbar];
     if (held.id == ITEM_NONE || held.count == 0) return;
 
     const ItemDef *idef = item_get_def(held.id);
     if (!idef) return;
 
-    int hx = base_x - 32;
-    int hy = base_y - 54;
+    int hx = base_x - 24;
+    int hy = base_y - 46;
 
     if (idef->places_block != BLOCK_AIR) {
         const BlockDef *bdef = block_get_def(idef->places_block);
-        /* Isometric 3-face 3D cube (top + left + right) */
-        int sz = 52;
+        int sz = 48;
         int tx_top = (bdef->tile_top & 15) * 16;
         int ty_top = (bdef->tile_top >> 4) * 16;
         int tx_side = (bdef->tile_side & 15) * 16;
         int ty_side = (bdef->tile_side >> 4) * 16;
 
-        /* Top diamond face */
         for (int py = 0; py < sz / 2; py++) {
             int y = hy + py;
             if (y < 0 || y >= CZ_SCREEN_H) continue;
@@ -223,7 +224,6 @@ static void draw_first_person_hand(Renderer *r, const GameState *gs) {
                 }
             }
         }
-        /* Left & right vertical faces */
         for (int py = 0; py < sz; py++) {
             int v = (py * 16) / sz;
             for (int px = 0; px < sz / 2; px++) {
@@ -231,7 +231,6 @@ static void draw_first_person_hand(Renderer *r, const GameState *gs) {
                 int idx = ((ty_side + v) * ATLAS_W + (tx_side + u)) * 4;
                 if (r->atlas_rgba[idx + 3] <= 32) continue;
 
-                /* Left face (shaded 0.82) */
                 int lx = hx + px;
                 int ly = hy + sz / 4 + py + (px / 2);
                 if (lx >= 0 && lx < CZ_SCREEN_W && ly >= 0 && ly < CZ_SCREEN_H) {
@@ -240,7 +239,6 @@ static void draw_first_person_hand(Renderer *r, const GameState *gs) {
                         (uint8_t)((r->atlas_rgba[idx + 1] * 210) >> 8),
                         (uint8_t)((r->atlas_rgba[idx + 2] * 210) >> 8));
                 }
-                /* Right face (shaded 0.68) */
                 int rx = hx + sz / 2 + px;
                 int ry = hy + sz / 2 + py - (px / 2);
                 if (rx >= 0 && rx < CZ_SCREEN_W && ry >= 0 && ry < CZ_SCREEN_H) {
@@ -252,10 +250,12 @@ static void draw_first_person_hand(Renderer *r, const GameState *gs) {
             }
         }
     } else {
-        /* 3D extruded pixel-art tool/item (back shadow thickness + front crisp sprite) */
-        int scale = 4;
+        /* Compact, sleek 3D extruded pixel-art tool/item gripped in hand */
+        int scale = 3;
         int tx = (idef->icon_tile & 15) * 16;
         int ty = (idef->icon_tile >> 4) * 16;
+        int ox = base_x - 16;
+        int oy = base_y - 36;
         for (int py = 0; py < 16; py++) {
             for (int px = 0; px < 16; px++) {
                 int idx = ((ty + py) * ATLAS_W + (tx + px)) * 4;
@@ -263,11 +263,9 @@ static void draw_first_person_hand(Renderer *r, const GameState *gs) {
                 uint8_t cr = r->atlas_rgba[idx + 0];
                 uint8_t cg = r->atlas_rgba[idx + 1];
                 uint8_t cb = r->atlas_rgba[idx + 2];
-                /* Extrusion side depth */
-                draw_filled_quad(fb, hx + px * scale + 3, hy + py * scale + 3, scale, scale,
+                draw_filled_quad(fb, ox + px * scale + 2, oy + py * scale + 2, scale, scale,
                                  pack_xrgb((uint8_t)(cr >> 1), (uint8_t)(cg >> 1), (uint8_t)(cb >> 1)));
-                /* Front face */
-                draw_filled_quad(fb, hx + px * scale, hy + py * scale, scale, scale,
+                draw_filled_quad(fb, ox + px * scale, oy + py * scale, scale, scale,
                                  pack_xrgb(cr, cg, cb));
             }
         }
@@ -284,8 +282,6 @@ void renderer_render_world(Renderer *r, GameState *gs) {
     float sun_bright;
     compute_sky_colors(w->time_of_day, &zr, &zg, &zb, &hr, &hg, &hb, &sun_bright);
 
-    /* Match player.c yaw convention:
-     * yaw=0 faces -Z; increasing yaw (mouse right -> in->rx > 0) turns RIGHT toward +X! */
     float cy = cosf(p->yaw), sy = sinf(p->yaw);
     float cp = cosf(p->pitch), sp = sinf(p->pitch);
 
@@ -309,9 +305,9 @@ void renderer_render_world(Renderer *r, GameState *gs) {
     r->tan_half_fov = tan_half;
     r->aspect = aspect;
 
-    /* Cap DDA distance to 30 blocks for silky browser FPS with smooth horizon fog */
-    const float max_dist = 30.0f;
-    const float fog_start = 18.0f;
+    /* 24-block horizon with smooth fog (fast in Wasm, matches render_distance=2) */
+    const float max_dist = 24.0f;
+    const float fog_start = 14.0f;
     const float inv_fog_span = 256.0f / (max_dist - fog_start);
 
     const float inv_rw = 2.0f / (float)SW_W;
@@ -322,6 +318,10 @@ void renderer_render_world(Renderer *r, GameState *gs) {
     const int32_t eye_bx = cz_floori(eye.x);
     const int32_t eye_by = cz_floori(eye.y);
     const int32_t eye_bz = cz_floori(eye.z);
+
+    int32_t start_cx = eye_bx >> 4;
+    int32_t start_cz = eye_bz >> 4;
+    Chunk *start_chunk = world_get_chunk(w, start_cx, start_cz);
 
     for (int py = 0; py < SW_H; py++) {
         float ndc_y = 1.0f - ((float)py + 0.5f) * inv_rh;
@@ -349,6 +349,13 @@ void renderer_render_world(Renderer *r, GameState *gs) {
             float dy = vy * inv_len;
             float dz = vz * inv_len;
 
+            /* Fast sky early-out if ray points above world ceiling */
+            if (eye_by >= CHUNK_H && dy >= 0.0f) {
+                row_col[px] = pack_xrgb((uint8_t)bg_r, (uint8_t)bg_g, (uint8_t)bg_b);
+                row_z[px] = max_dist;
+                continue;
+            }
+
             int32_t bx = eye_bx;
             int32_t by = eye_by;
             int32_t bz = eye_bz;
@@ -365,14 +372,16 @@ void renderer_render_world(Renderer *r, GameState *gs) {
             float t_max_y = ((dy >= 0.0f) ? ((float)(by + 1) - eye.y) : (eye.y - (float)by)) * t_delta_y;
             float t_max_z = ((dz >= 0.0f) ? ((float)(bz + 1) - eye.z) : (eye.z - (float)bz)) * t_delta_z;
 
-            int32_t cache_cx = bx >> 4;
-            int32_t cache_cz = bz >> 4;
-            Chunk *cache_c = world_get_chunk(w, cache_cx, cache_cz);
+            int32_t cache_cx = start_cx;
+            int32_t cache_cz = start_cz;
+            Chunk *cache_c = start_chunk;
 
             float t = 0.0f;
             int hit_axis = 0;
             int nx = 0, ny = 0, nz = 0;
             BlockId hit_blk = BLOCK_AIR;
+            int hit_tu = 0, hit_tv = 0;
+            int hit_cr = 0, hit_cg = 0, hit_cb = 0;
             bool in_water_hit = false;
 
             while (t < max_dist) {
@@ -421,7 +430,10 @@ void renderer_render_world(Renderer *r, GameState *gs) {
                 }
 
                 if (!cache_c || !cache_c->generated) continue;
-                if (by > cache_c->max_y) continue;
+                if (by > cache_c->max_y) {
+                    if (dy > 0.25f && by > cache_c->max_y + 12) break;
+                    continue;
+                }
 
                 BlockId blk = (BlockId)cache_c->blocks[(by << 8) | ((bz & 15) << 4) | (bx & 15)];
                 if (blk == BLOCK_AIR) continue;
@@ -429,7 +441,40 @@ void renderer_render_world(Renderer *r, GameState *gs) {
                     in_water_hit = true;
                     continue;
                 }
+
+                float u_f, v_f;
+                if (hit_axis == 0) {
+                    u_f = (eye.z + dz * t) - (float)bz;
+                    v_f = 1.0f - ((eye.y + dy * t) - (float)by);
+                } else if (hit_axis == 1) {
+                    u_f = (eye.x + dx * t) - (float)bx;
+                    v_f = (eye.z + dz * t) - (float)bz;
+                } else {
+                    u_f = (eye.x + dx * t) - (float)bx;
+                    v_f = 1.0f - ((eye.y + dy * t) - (float)by);
+                }
+
+                int tu = cz_clampi((int)(u_f * 16.0f), 0, 15);
+                int tv = cz_clampi((int)(v_f * 16.0f), 0, 15);
+
+                const BlockDef *def = block_get_def(blk);
+                uint8_t tile = def->tile_side;
+                if (ny > 0) tile = def->tile_top;
+                else if (ny < 0) tile = def->tile_bottom;
+
+                int aidx = ((((tile >> 4) * 16) + tv) * ATLAS_W + (((tile & 15) * 16) + tu)) * 4;
+                /* Alpha cutout test: transparent pixels (flowers, tall grass, leaves, glass, torches)
+                 * let the DDA ray pass straight through so there are ZERO black cutout boxes! */
+                if (def->transparent && r->atlas_rgba[aidx + 3] < 128) {
+                    continue;
+                }
+
                 hit_blk = blk;
+                hit_tu = tu;
+                hit_tv = tv;
+                hit_cr = r->atlas_rgba[aidx + 0];
+                hit_cg = r->atlas_rgba[aidx + 1];
+                hit_cb = r->atlas_rgba[aidx + 2];
                 break;
             }
 
@@ -450,36 +495,6 @@ void renderer_render_world(Renderer *r, GameState *gs) {
                 continue;
             }
 
-            float u_f, v_f;
-            if (hit_axis == 0) {
-                u_f = (eye.z + dz * t) - (float)bz;
-                v_f = 1.0f - ((eye.y + dy * t) - (float)by);
-            } else if (hit_axis == 1) {
-                u_f = (eye.x + dx * t) - (float)bx;
-                v_f = (eye.z + dz * t) - (float)bz;
-            } else {
-                u_f = (eye.x + dx * t) - (float)bx;
-                v_f = 1.0f - ((eye.y + dy * t) - (float)by);
-            }
-
-            int tu = (int)(u_f * 16.0f);
-            int tv = (int)(v_f * 16.0f);
-            tu = cz_clampi(tu, 0, 15);
-            tv = cz_clampi(tv, 0, 15);
-
-            const BlockDef *def = block_get_def(hit_blk);
-            uint8_t tile = def->tile_side;
-            if (ny > 0) tile = def->tile_top;
-            else if (ny < 0) tile = def->tile_bottom;
-
-            int tx = (tile & 15) * 16 + tu;
-            int ty = (tile >> 4) * 16 + tv;
-            int aidx = (ty * ATLAS_W + tx) * 4;
-            int cr = r->atlas_rgba[aidx + 0];
-            int cg = r->atlas_rgba[aidx + 1];
-            int cb = r->atlas_rgba[aidx + 2];
-
-            /* Fixed-point directional face shade & lighting (0..256) */
             int face_fp = 205;
             if (ny > 0) face_fp = 256;
             else if (ny < 0) face_fp = 140;
@@ -498,16 +513,15 @@ void renderer_render_world(Renderer *r, GameState *gs) {
             int sky_l = ((packed_l >> 4) * 17 * sun_b_fp) >> 8;
             int blk_l = (packed_l & 0x0F) * 17;
             int l_fp = (sky_l > blk_l) ? sky_l : blk_l;
-            l_fp = 42 + ((l_fp * 214) >> 8);
+            l_fp = 44 + ((l_fp * 212) >> 8);
             int shade_fp = (l_fp * face_fp) >> 8;
 
-            cr = (cr * shade_fp) >> 8;
-            cg = (cg * shade_fp) >> 8;
-            cb = (cb * shade_fp) >> 8;
+            int cr = (hit_cr * shade_fp) >> 8;
+            int cg = (hit_cg * shade_fp) >> 8;
+            int cb = (hit_cb * shade_fp) >> 8;
 
-            /* Block selection outline */
             if (p->target.hit && bx == p->target.bx && by == p->target.by && bz == p->target.bz) {
-                if (tu == 0 || tu == 15 || tv == 0 || tv == 15) {
+                if (hit_tu == 0 || hit_tu == 15 || hit_tv == 0 || hit_tv == 15) {
                     cr >>= 2;
                     cg >>= 2;
                     cb >>= 2;
@@ -539,28 +553,28 @@ void renderer_render_world(Renderer *r, GameState *gs) {
         }
     }
 
-    /* Project active mobs, dropped items, arrows, TNT, and particles into z-buffered color3d */
     entity_render_all(r, gs, sun_bright);
 
-    /* Fast division-free 4x4 upscale from 160x120 -> 640x480 backbuffer */
+    /* Fast division-free 5x5 upscale from 128x96 -> 640x480 backbuffer */
     uint32_t *fb = unkernel_fb_backbuffer();
     for (int sy = 0; sy < SW_H; sy++) {
         const uint32_t *src = &r->color3d[sy * SW_W];
-        uint32_t *row0 = &fb[(sy * 4) * CZ_SCREEN_W];
+        uint32_t *row0 = &fb[(sy * SW_SCALE) * CZ_SCREEN_W];
         for (int sx = 0; sx < SW_W; sx++) {
             uint32_t c = src[sx];
-            int dx = sx * 4;
+            int dx = sx * SW_SCALE;
             row0[dx + 0] = c;
             row0[dx + 1] = c;
             row0[dx + 2] = c;
             row0[dx + 3] = c;
+            row0[dx + 4] = c;
         }
-        memcpy(&fb[(sy * 4 + 1) * CZ_SCREEN_W], row0, CZ_SCREEN_W * sizeof(uint32_t));
-        memcpy(&fb[(sy * 4 + 2) * CZ_SCREEN_W], row0, CZ_SCREEN_W * sizeof(uint32_t));
-        memcpy(&fb[(sy * 4 + 3) * CZ_SCREEN_W], row0, CZ_SCREEN_W * sizeof(uint32_t));
+        memcpy(&fb[(sy * SW_SCALE + 1) * CZ_SCREEN_W], row0, CZ_SCREEN_W * sizeof(uint32_t));
+        memcpy(&fb[(sy * SW_SCALE + 2) * CZ_SCREEN_W], row0, CZ_SCREEN_W * sizeof(uint32_t));
+        memcpy(&fb[(sy * SW_SCALE + 3) * CZ_SCREEN_W], row0, CZ_SCREEN_W * sizeof(uint32_t));
+        memcpy(&fb[(sy * SW_SCALE + 4) * CZ_SCREEN_W], row0, CZ_SCREEN_W * sizeof(uint32_t));
     }
 
-    /* First-person 3D hand + held item at crisp 640x480 */
     if (gs->ui.screen == SCREEN_PLAYING) {
         draw_first_person_hand(r, gs);
     }
@@ -570,7 +584,6 @@ void renderer_end_frame(Renderer *r) {
     (void)r;
 }
 
-/* Called by entity_render.c */
 typedef struct {
     float x, y, z;
     float u, v;
@@ -587,14 +600,14 @@ void renderer_draw_3d_tris(Renderer *r, const RenderVert3D *verts, int vert_coun
         };
         Vec3 rel = vec3_sub(c, r->cam_pos);
         float z = vec3_dot(rel, r->cam_fwd);
-        if (z <= 0.15f || z >= 30.0f) continue;
+        if (z <= 0.15f || z >= 24.0f) continue;
 
         float sx = vec3_dot(rel, r->cam_right) / (z * r->aspect * r->tan_half_fov);
         float sy = vec3_dot(rel, r->cam_up) / (z * r->tan_half_fov);
         int px = (int)((sx * 0.5f + 0.5f) * (float)SW_W);
         int py = (int)((0.5f - sy * 0.5f) * (float)SW_H);
 
-        int rad = cz_clampi((int)(4.0f / z), 1, 6);
+        int rad = cz_clampi((int)(3.5f / z), 1, 5);
         uint32_t col = pack_xrgb(verts[i].r, verts[i].g, verts[i].b);
         for (int dy = -rad; dy <= rad; dy++) {
             int yy = py + dy;

@@ -64,8 +64,12 @@ async function bootGame(autodemo: boolean) {
     });
     btnSound.disabled = false;
 
-    const vm = await createKernel({
-      cpus: 1,
+    const targetCpus = window.crossOriginIsolated
+      ? Math.min(2, Math.max(1, navigator.hardwareConcurrency || 2))
+      : 1;
+
+    const baseOpts = {
+      cpus: targetCpus,
       display: { width: 640, height: 480 },
       sound: audioOut,
       mounts: {
@@ -73,10 +77,17 @@ async function bootGame(autodemo: boolean) {
           "camada-zero": binBytes,
         },
       },
-      onProgress: (p) => {
+      onProgress: (p: { stage: string }) => {
         setStatus(`Booting: ${p.stage}`, "warn");
       },
-    });
+    };
+
+    let vm;
+    try {
+      vm = await createKernel({ ...baseOpts, worker: true });
+    } catch {
+      vm = await createKernel({ ...baseOpts, cpus: 1, worker: false });
+    }
 
     await vm.exec("chmod", ["+x", "/app/camada-zero"]);
     await vm.exec("mkdir", ["-p", "/tmp/cz-save"]);
@@ -100,7 +111,13 @@ async function bootGame(autodemo: boolean) {
 
     overlay.classList.add("hidden");
     btnPointer.disabled = false;
-    setStatus(autodemo ? "Running (Autodemo)" : "Running", "ok");
+    const activeCpus = vm.stats().cpus || 1;
+    setStatus(
+      autodemo
+        ? `Running Autodemo (${activeCpus} CPU${activeCpus > 1 ? "s" : ""})`
+        : `Running (${activeCpus} CPU${activeCpus > 1 ? "s" : ""})`,
+      "ok"
+    );
 
     const resumeAudio = () => {
       audioOut?.resume();

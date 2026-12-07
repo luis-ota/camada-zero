@@ -691,72 +691,86 @@ static void draw_held_item(Renderer *r, const GameState *gs) {
     mat4_perspective(&proj, 65.0f, (float)CZ_SCREEN_W / (float)CZ_SCREEN_H, 0.05f, 10.0f);
     r->cam.vp = proj;
 
-    /* 1. ALWAYS render the player's 3D right forearm + cyan shirt sleeve cuff */
-    float arm_ox = (is_empty ? 0.44f : 0.50f) + bob_x - swing * 0.24f;
-    float arm_oy = (is_empty ? -0.44f : -0.50f) + bob_y + swing * 0.06f;
-    float arm_oz = (is_empty ? -0.66f : -0.72f) - swing * 0.14f;
-    float arm_rx = (is_empty ? 0.42f : 0.36f) + swing * 0.78f;
-    float arm_ry = (is_empty ? -0.48f : -0.42f) - swing * 0.32f;
-    float arm_rz = 0.22f - swing * 0.25f;
+    /* 1. ALWAYS render the player's 3D right forearm + cyan shirt sleeve cuff
+     * Positive arm_ry (+0.45) angles the front (-Z) fist INWARD from bottom-right
+     * so the sleeve cuff frames the lower-right corner and the fist sits at ~(0.36, -0.34, -0.72). */
+    float arm_ox = (is_empty ? 0.44f : 0.46f) + bob_x - swing * 0.16f;
+    float arm_oy = (is_empty ? -0.38f : -0.41f) + bob_y + swing * 0.04f;
+    float arm_oz = (is_empty ? -0.54f : -0.56f) - swing * 0.12f;
+    float arm_rx = (is_empty ? 0.28f : 0.24f) - swing * 0.65f;
+    float arm_ry = (is_empty ? 0.46f : 0.45f) + swing * 0.24f;
+    float arm_rz = 0.16f + swing * 0.18f;
 
-    /* Skin forearm */
+    /* Sleek skin forearm (front fist at local z = -0.20) */
     vm_push_box(vm_buf, &vm_cnt, MAX_VM_ITEM_VERTS + 256,
                 arm_ox, arm_oy, arm_oz, arm_rx, arm_ry, arm_rz,
-                -0.088f, -0.088f, -0.26f, 0.088f, 0.088f, 0.16f,
+                -0.064f, -0.064f, -0.20f, 0.064f, 0.064f, 0.10f,
                 0, 0, 0, 0, lr, lg, lb, 224, 174, 138, 255);
-    /* Teal/blue shirt sleeve cuff at rear of forearm */
+    /* Teal/cyan shirt sleeve cuff visibly framing bottom-right corner */
     vm_push_box(vm_buf, &vm_cnt, MAX_VM_ITEM_VERTS + 256,
                 arm_ox, arm_oy, arm_oz, arm_rx, arm_ry, arm_rz,
-                -0.096f, -0.096f, 0.14f, 0.096f, 0.096f, 0.34f,
+                -0.072f, -0.072f, 0.09f, 0.072f, 0.072f, 0.28f,
                 0, 0, 0, 0, lr, lg, lb, 44, 152, 168, 255);
 
-    /* 2. Render held 3D Torch, 3D Block, or 3D Extruded Voxel Item gripped in hand */
+    /* Fist world anchor (front tip of forearm in view space) */
+    float fist_x = 0.365f + bob_x - swing * 0.16f;
+    float fist_y = -0.335f + bob_y + swing * 0.04f;
+    float fist_z = -0.715f - swing * 0.12f;
+
+    /* 2. Render held 3D Torch, 3D Block, or 3D Extruded Voxel Item gripped right in the fist */
     if (is_torch) {
-        float tx = 0.38f + bob_x - swing * 0.22f;
-        float ty = -0.26f + bob_y + swing * 0.04f;
-        float tz = -0.68f - swing * 0.14f;
-        float trx = 0.12f + swing * 0.65f;
-        float try_a = -0.35f;
-        float trz = 0.14f;
+        float tx = fist_x - 0.01f;
+        float ty = fist_y + 0.08f;
+        float tz = fist_z - 0.01f;
+        float trx = -0.14f - swing * 0.65f;
+        float try_a = 0.25f;
+        float trz = 0.10f;
         /* Wooden torch shaft */
         vm_push_box(vm_buf, &vm_cnt, MAX_VM_ITEM_VERTS + 256,
                     tx, ty, tz, trx, try_a, trz,
-                    -0.026f, -0.16f, -0.026f, 0.026f, 0.09f, 0.026f,
+                    -0.022f, -0.13f, -0.022f, 0.022f, 0.09f, 0.022f,
                     0, 0, 0, 0, lr, lg, lb, 146, 102, 52, 255);
         /* Bright glowing ember & flame tip */
         vm_push_box(vm_buf, &vm_cnt, MAX_VM_ITEM_VERTS + 256,
                     tx, ty, tz, trx, try_a, trz,
-                    -0.030f, 0.09f, -0.030f, 0.030f, 0.155f, 0.030f,
+                    -0.026f, 0.09f, -0.026f, 0.026f, 0.148f, 0.026f,
                     0, 0, 0, 0, 1.0f, 1.0f, 1.0f, 255, 224, 72, 255);
         /* Soft translucent flame halo */
         vm_push_box(vm_buf, &vm_cnt, MAX_VM_ITEM_VERTS + 256,
                     tx, ty, tz, trx, try_a, trz,
-                    -0.052f, 0.08f, -0.052f, 0.052f, 0.185f, 0.052f,
-                    0, 0, 0, 0, 1.0f, 1.0f, 1.0f, 255, 172, 42, 110);
+                    -0.046f, 0.08f, -0.046f, 0.046f, 0.175f, 0.046f,
+                    0, 0, 0, 0, 1.0f, 1.0f, 1.0f, 255, 172, 42, 105);
     } else if (is_block) {
         const BlockDef *bdef = block_get_def(idef->places_block);
-        float bx = 0.36f + bob_x - swing * 0.24f;
-        float by = -0.28f + bob_y - swing * 0.06f;
-        float bz = -0.72f - swing * 0.14f;
-        float brx = 0.24f + swing * 0.70f;
-        float bry = -0.72f - swing * 0.35f;
+        float bx = fist_x - 0.02f;
+        float by = fist_y + 0.07f;
+        float bz = fist_z - 0.04f;
+        float brx = 0.22f - swing * 0.70f;
+        float bry = -0.68f + swing * 0.30f;
         float brz = 0.08f;
         vm_push_box(vm_buf, &vm_cnt, MAX_VM_ITEM_VERTS + 256,
                     bx, by, bz, brx, bry, brz,
-                    -0.135f, -0.135f, -0.135f, 0.135f, 0.135f, 0.135f,
+                    -0.12f, -0.12f, -0.12f, 0.12f, 0.12f, 0.12f,
                     bdef->tile_top, bdef->tile_side, bdef->tile_front, bdef->tile_bottom,
                     lr, lg, lb, 255, 255, 255, 255);
     } else if (!is_empty && idef->icon_tile != 0) {
-        /* 3D Extruded Pixel-Art Voxel Mesh gripped naturally in the player's hand */
+        /* 3D Extruded Pixel-Art Voxel Mesh pivoted at the handle grip inside the player's fist */
         build_extruded_item_mesh(r, idef->icon_tile);
         bool is_tool = (idef->tool_type != TOOL_NONE);
-        float scale = is_tool ? 0.38f : 0.26f;
-        float ix = (is_tool ? 0.36f : 0.34f) + bob_x - swing * 0.28f;
-        float iy = (is_tool ? -0.22f : -0.28f) + bob_y - swing * 0.08f;
-        float iz = -0.68f - swing * 0.16f;
-        float irx = (is_tool ? 0.10f : 0.18f) + swing * 0.95f;
-        float iry = (is_tool ? -0.58f : -0.45f) - swing * 0.35f;
-        float irz = (is_tool ? -0.18f : 0.08f) + swing * 0.40f;
+        float scale = is_tool ? 0.36f : 0.22f;
+
+        /* Shift local pivot to lower-left handle grip (-0.25, -0.25) for tools so the fist grips the handle */
+        float piv_x = is_tool ? -0.25f : 0.0f;
+        float piv_y = is_tool ? -0.25f : -0.10f;
+
+        float ix = fist_x - (is_tool ? 0.01f : 0.02f);
+        float iy = fist_y + (is_tool ? 0.02f : 0.06f);
+        float iz = fist_z - (is_tool ? 0.02f : 0.03f);
+
+        /* Z=+0.62 stands diagonal handle nearly vertical; Y=-1.10 aims axe blade & pickaxe tip FORWARD (-Z) */
+        float irz = is_tool ? (0.62f + swing * 0.18f) : 0.08f;
+        float irx = is_tool ? (-0.12f - swing * 1.15f) : (0.14f - swing * 0.65f);
+        float iry = is_tool ? (-1.10f - swing * 0.18f) : (-0.52f);
 
         float cx = cosf(irx), sx = sinf(irx);
         float cy = cosf(iry), sy = sinf(iry);
@@ -766,7 +780,10 @@ static void draw_held_item(Renderer *r, const GameState *gs) {
         if (vm_cnt + n > MAX_VM_ITEM_VERTS + 256) n = (MAX_VM_ITEM_VERTS + 256) - vm_cnt;
         for (int i = 0; i < n; i++) {
             RenderVert3D v = r->item_mesh[i];
-            float lx = v.x * scale, ly = v.y * scale, lz = v.z * scale;
+            float lx = (v.x - piv_x) * scale;
+            float ly = (v.y - piv_y) * scale;
+            float lz = v.z * scale;
+            /* Rotate Z -> X -> Y */
             float x1 = lx * cz - ly * sz;
             float y1 = lx * sz + ly * cz;
             float y2 = y1 * cx - lz * sx;

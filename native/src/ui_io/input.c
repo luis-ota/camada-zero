@@ -9,6 +9,7 @@
 static SDL_GameController *g_controller = NULL;
 static SDL_Joystick *g_joystick = NULL;
 static SDL_JoystickID g_joy_id = -1;
+static bool g_is_r36s_pad = false;
 
 static bool g_raw_down[ACT_COUNT];
 static bool g_kbd_down[ACT_COUNT];
@@ -41,13 +42,57 @@ static float apply_deadzone(float v, float dz) {
     return sign * norm;
 }
 
+static bool is_r36s_gamepad(int dev_index) {
+    const char *jname = SDL_JoystickNameForIndex(dev_index);
+    if (jname && (strstr(jname, "GO-Super") != NULL || strstr(jname, "retrogame") != NULL)) {
+        return true;
+    }
+    SDL_JoystickGUID guid = SDL_JoystickGetDeviceGUID(dev_index);
+    char gstr[40];
+    SDL_JoystickGetGUIDString(guid, gstr, sizeof(gstr));
+    if (strcmp(gstr, "190000004b4800000011000000010000") == 0) {
+        return true;
+    }
+    return false;
+}
+
 static void open_first_controller(InputState *in) {
     int num = SDL_NumJoysticks();
+
+    /* First pass: detect R36S GO-Super Gamepad and open as raw SDL_Joystick so
+     * SDL2's built-in Xbox GameController layout never swaps physical A/B/X/Y.
+     * Verified against R36S /etc/emulationstation/es_input.cfg:
+     *   b0=B(bottom), b1=A(right), b2=X(top), b3=Y(left),
+     *   b4=L1, b5=R1, b6=L2, b7=R2,
+     *   b8=UP, b9=DOWN, b10=LEFT, b11=RIGHT,
+     *   b12=SELECT, b13=START, b14=L3, b15=R3.
+     */
+    for (int i = 0; i < num; i++) {
+        if (is_r36s_gamepad(i)) {
+            g_joystick = SDL_JoystickOpen(i);
+            if (g_joystick) {
+                g_controller = NULL;
+                g_is_r36s_pad = true;
+                g_joy_id = SDL_JoystickInstanceID(g_joystick);
+                const char *name = SDL_JoystickName(g_joystick);
+                snprintf(in->controller_name, sizeof(in->controller_name), "%s (R36S)",
+                         name ? name : "GO-Super Gamepad");
+                SDL_JoystickGUID guid = SDL_JoystickGetGUID(g_joystick);
+                SDL_JoystickGetGUIDString(guid, in->controller_guid, sizeof(in->controller_guid));
+                in->using_gamepad = true;
+                log_event(in, "R36S GO-Super Gamepad connected");
+                return;
+            }
+        }
+    }
+
+    /* Second pass: standard PC/USB GameController */
     for (int i = 0; i < num; i++) {
         if (SDL_IsGameController(i)) {
             g_controller = SDL_GameControllerOpen(i);
             if (g_controller) {
                 g_joystick = SDL_GameControllerGetJoystick(g_controller);
+                g_is_r36s_pad = false;
                 g_joy_id = SDL_JoystickInstanceID(g_joystick);
                 const char *name = SDL_GameControllerName(g_controller);
                 snprintf(in->controller_name, sizeof(in->controller_name), "%s",
@@ -60,10 +105,13 @@ static void open_first_controller(InputState *in) {
             }
         }
     }
-    /* Fallback: raw joystick (e.g. unmapped R36S GO-Super Gamepad) */
+
+    /* Fallback: generic raw joystick */
     for (int i = 0; i < num; i++) {
         g_joystick = SDL_JoystickOpen(i);
         if (g_joystick) {
+            g_controller = NULL;
+            g_is_r36s_pad = false;
             g_joy_id = SDL_JoystickInstanceID(g_joystick);
             const char *name = SDL_JoystickName(g_joystick);
             snprintf(in->controller_name, sizeof(in->controller_name), "%s",
@@ -75,6 +123,7 @@ static void open_first_controller(InputState *in) {
             return;
         }
     }
+
     snprintf(in->controller_name, sizeof(in->controller_name), "Keyboard + Mouse");
     snprintf(in->controller_guid, sizeof(in->controller_guid), "none");
     in->using_gamepad = false;
@@ -90,6 +139,7 @@ static void close_controller(InputState *in) {
         g_joystick = NULL;
     }
     g_joy_id = -1;
+    g_is_r36s_pad = false;
     if (in) {
         in->using_gamepad = false;
         snprintf(in->controller_name, sizeof(in->controller_name), "Keyboard + Mouse");
@@ -117,9 +167,12 @@ static int map_gc_button(uint8_t btn) {
     }
 }
 
-/* R36S GO-Super Gamepad raw joystick button mapping:
- * SDL2 GameController does NOT map SELECT(12), START(13), L3(14) on R36S.
- * We also map standard raw buttons if controller is opened as raw joystick.
+/* Exact R36S GO-Super Gamepad raw joystick button mapping
+ * (matches physical silkscreen labels & /etc/emulationstation/es_input.cfg):
+ *   0=B (bottom), 1=A (right), 2=X (top), 3=Y (left),
+ *   4=L1, 5=R1, 6=L2, 7=R2,
+ *   8=UP, 9=DOWN, 10=LEFT, 11=RIGHT,
+ *   12=SELECT, 13=START, 14=L3, 15=R3
  */
 static int map_raw_joy_button(uint8_t btn, bool has_gc) {
     switch (btn) {
@@ -131,8 +184,8 @@ static int map_raw_joy_button(uint8_t btn, bool has_gc) {
     }
     if (has_gc) return -1;
     switch (btn) {
-        case 0:  return ACT_A;
-        case 1:  return ACT_B;
+        case 0:  return ACT_B;
+        case 1:  return ACT_A;
         case 2:  return ACT_X;
         case 3:  return ACT_Y;
         case 4:  return ACT_L1;
@@ -145,6 +198,15 @@ static int map_raw_joy_button(uint8_t btn, bool has_gc) {
         case 11: return ACT_RIGHT;
         default: return -1;
     }
+}
+
+static const char *action_short_name(int act) {
+    static const char *names[ACT_COUNT] = {
+        "A", "B", "X", "Y", "L1", "R1", "L2", "R2",
+        "UP", "DOWN", "LEFT", "RIGHT", "SELECT", "START", "L3", "R3"
+    };
+    if (act >= 0 && act < ACT_COUNT) return names[act];
+    return "?";
 }
 
 void input_init(InputState *in) {
@@ -188,7 +250,7 @@ void input_poll(InputState *in, bool *out_quit) {
                 break;
 
             case SDL_CONTROLLERDEVICEADDED:
-                if (!g_controller) {
+                if (!g_controller && !g_joystick) {
                     open_first_controller(in);
                 }
                 break;
@@ -217,13 +279,14 @@ void input_poll(InputState *in, bool *out_quit) {
 
             case SDL_CONTROLLERBUTTONDOWN:
             case SDL_CONTROLLERBUTTONUP: {
+                if (g_is_r36s_pad) break;
                 bool is_down = (ev.type == SDL_CONTROLLERBUTTONDOWN);
                 int act = map_gc_button(ev.cbutton.button);
                 if (act >= 0 && act < ACT_COUNT) {
                     g_raw_down[act] = is_down;
                     if (is_down) {
                         char buf[48];
-                        snprintf(buf, sizeof(buf), "GC btn %d -> act %d", ev.cbutton.button, act);
+                        snprintf(buf, sizeof(buf), "GC btn %d -> %s", ev.cbutton.button, action_short_name(act));
                         log_event(in, buf);
                     }
                 }
@@ -239,7 +302,7 @@ void input_poll(InputState *in, bool *out_quit) {
                     g_joy_btn_down[act] = is_down;
                     if (is_down) {
                         char buf[48];
-                        snprintf(buf, sizeof(buf), "JOY btn %d -> act %d", ev.jbutton.button, act);
+                        snprintf(buf, sizeof(buf), "JOY btn %d -> %s", ev.jbutton.button, action_short_name(act));
                         log_event(in, buf);
                     }
                 }
@@ -328,7 +391,7 @@ void input_poll(InputState *in, bool *out_quit) {
     float lx = 0.0f, ly = 0.0f, rx = 0.0f, ry = 0.0f;
     bool trig_l2 = false, trig_r2 = false;
 
-    if (g_controller) {
+    if (g_controller && !g_is_r36s_pad) {
         lx = (float)SDL_GameControllerGetAxis(g_controller, SDL_CONTROLLER_AXIS_LEFTX) / 32767.0f;
         ly = (float)SDL_GameControllerGetAxis(g_controller, SDL_CONTROLLER_AXIS_LEFTY) / 32767.0f;
         rx = (float)SDL_GameControllerGetAxis(g_controller, SDL_CONTROLLER_AXIS_RIGHTX) / 32767.0f;

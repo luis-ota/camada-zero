@@ -13,6 +13,33 @@ static int g_recipe_scroll = 0;
 static int g_catalog_cursor = 0;
 static int g_catalog_scroll = 0;
 static bool g_last_have_save = false;
+static ScreenState g_prev_screen = SCREEN_TITLE;
+
+#define MAX_SORTED_RECIPES 128
+
+static int build_sorted_recipes(const Inventory *inv, bool at_table, int *out_indices, int max_out, int *out_ready) {
+    int total = crafting_get_recipe_count();
+    if (total > max_out) total = max_out;
+    int n = 0;
+    int ready = 0;
+    /* Pass 1: craftable recipes on top */
+    for (int i = 0; i < total; i++) {
+        const CraftingRecipe *r = crafting_get_recipe(i);
+        if (r && crafting_can_craft(inv, r, at_table)) {
+            out_indices[n++] = i;
+            ready++;
+        }
+    }
+    /* Pass 2: locked recipes below */
+    for (int i = 0; i < total; i++) {
+        const CraftingRecipe *r = crafting_get_recipe(i);
+        if (r && !crafting_can_craft(inv, r, at_table)) {
+            out_indices[n++] = i;
+        }
+    }
+    if (out_ready) *out_ready = ready;
+    return n;
+}
 
 /* 3D Beveled Minecraft-style dark stone panel */
 static void draw_panel(Renderer *r, float x, float y, float w, float h, uint8_t a) {
@@ -314,6 +341,20 @@ void ui_update(GameState *gs, float dt) {
         if (ui->toast_timer < 0.0f) ui->toast_timer = 0.0f;
     }
 
+    /* Auto-focus Crafting tab when opening a Crafting Table */
+    if (ui->screen != g_prev_screen) {
+        if (ui->screen == SCREEN_CRAFTING) {
+            g_focus_recipes = true;
+            g_recipe_cursor = 0;
+            g_recipe_scroll = 0;
+            ui->inv_grabbed_slot = -1;
+        } else if (ui->screen == SCREEN_INVENTORY) {
+            g_recipe_cursor = 0;
+            g_recipe_scroll = 0;
+        }
+        g_prev_screen = ui->screen;
+    }
+
     /* Handle death transition */
     if (ui->screen == SCREEN_PLAYING && gs->player.dead) {
         ui->screen = SCREEN_GAMEOVER;
@@ -529,9 +570,16 @@ void ui_update(GameState *gs, float dt) {
                 audio_play(SFX_UI_MOVE, 0.5f);
                 break;
             }
-            if (in->pressed[ACT_L1] || in->pressed[ACT_R1]) {
-                g_focus_recipes = !g_focus_recipes;
-                audio_play(SFX_UI_MOVE, 0.5f);
+            if (in->pressed[ACT_L1]) {
+                if (g_focus_recipes) {
+                    g_focus_recipes = false;
+                    audio_play(SFX_UI_MOVE, 0.5f);
+                }
+            } else if (in->pressed[ACT_R1]) {
+                if (!g_focus_recipes) {
+                    g_focus_recipes = true;
+                    audio_play(SFX_UI_MOVE, 0.5f);
+                }
             }
             if (!g_focus_recipes) {
                 int total = INV_TOTAL_SLOTS + ARMOR_SLOTS;
@@ -555,19 +603,28 @@ void ui_update(GameState *gs, float dt) {
                     }
                 }
             } else {
-                int rcount = crafting_get_recipe_count();
+                int sorted[MAX_SORTED_RECIPES];
+                int ready_cnt = 0;
+                int rcount = build_sorted_recipes(&gs->player.inv, ui->crafting_at_table,
+                                                  sorted, MAX_SORTED_RECIPES, &ready_cnt);
                 if (rcount > 0) {
+                    if (g_recipe_cursor >= rcount) g_recipe_cursor = rcount - 1;
                     if (up)   { g_recipe_cursor = (g_recipe_cursor + rcount - 1) % rcount; audio_play(SFX_UI_MOVE, 0.4f); }
                     if (down) { g_recipe_cursor = (g_recipe_cursor + 1) % rcount; audio_play(SFX_UI_MOVE, 0.4f); }
                     if (g_recipe_cursor < g_recipe_scroll) g_recipe_scroll = g_recipe_cursor;
-                    if (g_recipe_cursor >= g_recipe_scroll + 9) g_recipe_scroll = g_recipe_cursor - 8;
+                    if (g_recipe_cursor >= g_recipe_scroll + 8) g_recipe_scroll = g_recipe_cursor - 7;
                     if (confirm) {
-                        const CraftingRecipe *rec = crafting_get_recipe(g_recipe_cursor);
+                        const CraftingRecipe *rec = crafting_get_recipe(sorted[g_recipe_cursor]);
                         if (rec && crafting_execute(&gs->player.inv, rec, ui->crafting_at_table)) {
-                            audio_play(SFX_UI_CONFIRM, 0.8f);
-                            ui_show_toast(ui, rec->name ? rec->name : "Crafted!", 1.2f);
+                            audio_play(SFX_UI_CONFIRM, 0.85f);
+                            char msg[64];
+                            snprintf(msg, sizeof(msg), "Crafted %s x%d!",
+                                     rec->name ? rec->name : "Item", rec->output_count);
+                            ui_show_toast(ui, msg, 1.8f);
+                        } else if (rec && rec->requires_table && !ui->crafting_at_table) {
+                            ui_show_toast(ui, "Needs a Crafting Table!", 1.5f);
                         } else {
-                            ui_show_toast(ui, "Missing ingredients or Crafting Table", 1.4f);
+                            ui_show_toast(ui, "Need more materials!", 1.4f);
                         }
                     }
                 }
@@ -853,124 +910,195 @@ void menus_render(GameState *gs) {
 
         case SCREEN_INVENTORY:
         case SCREEN_CRAFTING: {
-            draw_panel(r, 22, 30, 596, 420, 242);
-            font_draw_text_shadow(r, 38, 42,
-                                  ui->crafting_at_table ? "CRAFTING TABLE & INVENTORY" : "INVENTORY & CRAFTING",
-                                  1.5f, 255, 232, 136, 255);
-            font_draw_text_shadow(r, 38, 62, "L1/R1: Switch Panel   A: Move/Craft   B/X: Close", 1.0f, 185, 198, 218, 255);
+            int sorted[MAX_SORTED_RECIPES];
+            int ready_cnt = 0;
+            int rcount = build_sorted_recipes(&gs->player.inv, ui->crafting_at_table,
+                                              sorted, MAX_SORTED_RECIPES, &ready_cnt);
+            if (rcount > 0 && g_recipe_cursor >= rcount) g_recipe_cursor = rcount - 1;
 
-            /* Divider line between left Inventory and right Recipe Book */
-            renderer_draw_rect(r, 324, 80, 2, 356, 18, 20, 26, 240);
-            renderer_draw_rect(r, 326, 80, 1, 356, 78, 84, 98, 180);
+            draw_panel(r, 18, 22, 604, 436, 244);
+
+            /* Top Highlighted Tab Bar: [L1] INVENTORY  |  [R1] CRAFTING (N ready) */
+            float tab_y = 32.0f;
+            float tab_h = 26.0f;
+            bool inv_active = !g_focus_recipes;
+            /* Left Tab: INVENTORY */
+            renderer_draw_rect(r, 32, tab_y, 280, tab_h,
+                               inv_active ? 54 : 30, inv_active ? 114 : 34, inv_active ? 74 : 44, 245);
+            if (inv_active) {
+                renderer_draw_rect(r, 32, tab_y, 280, 2, 248, 214, 96, 255);
+            }
+            font_draw_text_shadow(r, 44, tab_y + 8, "[L1] INVENTORY", 1.2f,
+                                  inv_active ? 255 : 165, inv_active ? 248 : 172, inv_active ? 190 : 188, 255);
+
+            /* Right Tab: CRAFTING (N ready) */
+            char ctab[48];
+            snprintf(ctab, sizeof(ctab), "[R1] %s (%d ready)",
+                     ui->crafting_at_table ? "TABLE CRAFT" : "CRAFTING", ready_cnt);
+            renderer_draw_rect(r, 326, tab_y, 282, tab_h,
+                               g_focus_recipes ? 54 : 30, g_focus_recipes ? 114 : 34, g_focus_recipes ? 74 : 44, 245);
+            if (g_focus_recipes) {
+                renderer_draw_rect(r, 326, tab_y, 282, 2, 248, 214, 96, 255);
+            }
+            font_draw_text_shadow(r, 338, tab_y + 8, ctab, 1.2f,
+                                  g_focus_recipes ? 160 : (ready_cnt > 0 ? 150 : 165),
+                                  g_focus_recipes ? 255 : (ready_cnt > 0 ? 235 : 172),
+                                  g_focus_recipes ? 165 : (ready_cnt > 0 ? 155 : 188), 255);
+
+            /* Divider line between left Inventory and right Crafting Book */
+            renderer_draw_rect(r, 318, 66, 2, 360, 16, 18, 24, 240);
+            renderer_draw_rect(r, 320, 66, 1, 360, 78, 84, 98, 180);
 
             /* Left panel: Armor + Backpack (27) + Hotbar (9) */
             const float sz = 28.0f;
             const float gap = 3.0f;
-            const float lx = 36.0f;
-            font_draw_text_shadow(r, lx, 84, g_focus_recipes ? "Inventory" : "> Inventory", 1.2f,
-                                  g_focus_recipes ? 180 : 240, g_focus_recipes ? 190 : 248, g_focus_recipes ? 205 : 255, 255);
+            const float lx = 32.0f;
 
             /* Armor row (slots 36..39) */
+            font_draw_text_shadow(r, lx, 70, "Armor", 1.0f, 175, 186, 206, 255);
             for (int a = 0; a < ARMOR_SLOTS; a++) {
                 int idx = INV_TOTAL_SLOTS + a;
                 float sx = lx + (float)a * (sz + gap);
-                float sy = 104.0f;
-                draw_slot_box(r, sx, sy, sz, !g_focus_recipes && ui->inv_cursor == idx, ui->inv_grabbed_slot == idx);
+                float sy = 84.0f;
+                draw_slot_box(r, sx, sy, sz, inv_active && ui->inv_cursor == idx, ui->inv_grabbed_slot == idx);
                 draw_item_icon(r, &gs->player.inv.armor[a], sx + 3, sy + 3, sz - 6);
             }
-            font_draw_text_shadow(r, lx + 132, 114, "Armor Slots", 1.0f, 175, 186, 206, 255);
 
             /* Backpack 3x9 (slots 9..35) */
+            font_draw_text_shadow(r, lx, 122, "Backpack", 1.0f, 175, 186, 206, 255);
             for (int row = 0; row < 3; row++) {
                 for (int col = 0; col < 9; col++) {
                     int idx = HOTBAR_SLOTS + row * 9 + col;
                     float sx = lx + (float)col * (sz + gap);
-                    float sy = 148.0f + (float)row * (sz + gap);
-                    draw_slot_box(r, sx, sy, sz, !g_focus_recipes && ui->inv_cursor == idx, ui->inv_grabbed_slot == idx);
+                    float sy = 136.0f + (float)row * (sz + gap);
+                    draw_slot_box(r, sx, sy, sz, inv_active && ui->inv_cursor == idx, ui->inv_grabbed_slot == idx);
                     draw_item_icon(r, &gs->player.inv.slots[idx], sx + 3, sy + 3, sz - 6);
                 }
             }
 
             /* Hotbar 1x9 (slots 0..8) */
-            font_draw_text_shadow(r, lx, 246, "Hotbar", 1.0f, 165, 176, 196, 255);
+            font_draw_text_shadow(r, lx, 236, "Hotbar", 1.0f, 175, 186, 206, 255);
             for (int col = 0; col < 9; col++) {
                 float sx = lx + (float)col * (sz + gap);
-                float sy = 260.0f;
-                draw_slot_box(r, sx, sy, sz, !g_focus_recipes && ui->inv_cursor == col, ui->inv_grabbed_slot == col);
+                float sy = 250.0f;
+                draw_slot_box(r, sx, sy, sz, inv_active && ui->inv_cursor == col, ui->inv_grabbed_slot == col);
                 draw_item_icon(r, &gs->player.inv.slots[col], sx + 3, sy + 3, sz - 6);
             }
 
             /* Selected item info card */
-            draw_inset_panel(r, lx, 304, 276, 52, 230);
-            if (!g_focus_recipes) {
+            draw_inset_panel(r, lx, 294, 276, 56, 230);
+            if (inv_active) {
                 ItemStack *cur = get_inv_slot_ptr(&gs->player, ui->inv_cursor);
                 if (cur && cur->id != ITEM_NONE) {
                     const ItemDef *d = item_get_def(cur->id);
-                    draw_item_icon(r, cur, lx + 8, 314, 28);
-                    font_draw_text_shadow(r, lx + 44, 316, d && d->name ? d->name : "Item", 1.25f, 255, 240, 165, 255);
-                    char qty[32];
-                    snprintf(qty, sizeof(qty), "Count: %d", cur->count);
-                    font_draw_text_shadow(r, lx + 44, 334, qty, 1.0f, 190, 204, 224, 255);
+                    draw_item_icon(r, cur, lx + 8, 306, 30);
+                    font_draw_text_shadow(r, lx + 46, 306, d && d->name ? d->name : "Item", 1.2f, 255, 240, 165, 255);
+                    char qty[48];
+                    snprintf(qty, sizeof(qty), "Count: %d  |  A: %s",
+                             cur->count, ui->inv_grabbed_slot < 0 ? "Pick up" : "Swap");
+                    font_draw_text_shadow(r, lx + 46, 326, qty, 1.0f, 190, 204, 224, 255);
                 } else {
-                    font_draw_text_shadow(r, lx + 10, 324, "Empty Slot", 1.0f, 130, 140, 156, 255);
+                    font_draw_text_shadow(r, lx + 12, 316,
+                                          ui->inv_grabbed_slot < 0 ? "Empty Slot" : "Press A to Place Here",
+                                          1.0f, 150, 162, 180, 255);
                 }
             } else {
-                font_draw_text_shadow(r, lx + 10, 324, "Press A to Craft Selected Recipe", 1.0f, 150, 238, 158, 255);
+                font_draw_text_shadow(r, lx + 10, 308, "Crafting Tab Active", 1.1f, 145, 245, 155, 255);
+                font_draw_text_shadow(r, lx + 10, 328, "Press L1 to manage Inventory", 1.0f, 175, 188, 208, 255);
             }
 
-            /* Right panel: Recipe Book with 16x16 pixel-art item icons */
-            const float rx = 338.0f;
-            font_draw_text_shadow(r, rx, 84, g_focus_recipes ? "> Recipe Book" : "Recipe Book", 1.2f,
-                                  g_focus_recipes ? 150 : 140, g_focus_recipes ? 255 : 215, g_focus_recipes ? 155 : 148, 255);
-
-            int rcount = crafting_get_recipe_count();
-            int visible = 9;
+            /* Right panel: Sorted Recipe Book (Craftable on top with [CRAFT] tag) */
+            const float rx = 330.0f;
+            int visible = 8;
             for (int i = 0; i < visible && (g_recipe_scroll + i) < rcount; i++) {
-                int ridx = g_recipe_scroll + i;
-                const CraftingRecipe *rec = crafting_get_recipe(ridx);
+                int sidx = g_recipe_scroll + i;
+                const CraftingRecipe *rec = crafting_get_recipe(sorted[sidx]);
                 if (!rec) continue;
                 bool can = crafting_can_craft(&gs->player.inv, rec, ui->crafting_at_table);
-                bool sel = g_focus_recipes && (ridx == g_recipe_cursor);
-                float ry = 104.0f + (float)i * 26.0f;
+                bool sel = g_focus_recipes && (sidx == g_recipe_cursor);
+                float ry = 68.0f + (float)i * 25.0f;
 
                 if (sel) {
-                    renderer_draw_rect(r, rx - 3, ry - 1, 268, 24, 52, 114, 70, 240);
-                    renderer_draw_rect(r, rx - 3, ry - 1, 268, 1, 130, 220, 148, 240);
+                    renderer_draw_rect(r, rx - 2, ry - 1, 280, 23,
+                                       can ? 48 : 68, can ? 124 : 74, can ? 68 : 92, 245);
+                    renderer_draw_rect(r, rx - 2, ry - 1, 280, 1,
+                                       can ? 150 : 210, can ? 245 : 195, can ? 160 : 125, 255);
                 } else {
-                    renderer_draw_rect(r, rx - 3, ry - 1, 268, 24, can ? 34 : 26, can ? 46 : 30, can ? 40 : 38, 185);
+                    renderer_draw_rect(r, rx - 2, ry - 1, 280, 23,
+                                       can ? 30 : 24, can ? 56 : 28, can ? 38 : 36, 200);
                 }
 
-                /* Mini inset slot + 16x16 item icon */
-                draw_slot_box(r, rx, ry + 1, 20, false, false);
-                draw_item_icon_by_id(r, rec->output_item, rx + 2, ry + 3, 16);
+                draw_slot_box(r, rx + 1, ry + 1, 19, false, false);
+                draw_item_icon_by_id(r, rec->output_item, rx + 3, ry + 3, 15);
 
-                char rline[64];
-                snprintf(rline, sizeof(rline), "%s x%d%s", rec->name ? rec->name : "Recipe",
-                         rec->output_count, rec->requires_table ? " [T]" : "");
-                font_draw_text_shadow(r, rx + 26, ry + 7, rline, 1.0f,
-                                      can ? 235 : 138, can ? 255 : 144, can ? 220 : 156, 255);
+                char rline[48];
+                snprintf(rline, sizeof(rline), "%.18s x%d", rec->name ? rec->name : "Recipe", rec->output_count);
+                font_draw_text_shadow(r, rx + 25, ry + 6, rline, 1.0f,
+                                      can ? 242 : 138, can ? 255 : 144, can ? 228 : 156, 255);
+
+                if (can) {
+                    renderer_draw_rect(r, rx + 216, ry + 3, 58, 15, 36, 148, 62, 240);
+                    font_draw_text_shadow(r, rx + 221, ry + 6, "CRAFT", 1.0f, 240, 255, 235, 255);
+                } else if (rec->requires_table && !ui->crafting_at_table) {
+                    font_draw_text_shadow(r, rx + 218, ry + 6, "[TABLE]", 1.0f, 210, 165, 95, 255);
+                }
             }
 
-            /* Styled Inset Ingredients Box */
+            /* Visual Recipe Formula Box: Ingredients ==> Output */
             if (rcount > 0 && g_recipe_cursor < rcount) {
-                const CraftingRecipe *rec = crafting_get_recipe(g_recipe_cursor);
+                const CraftingRecipe *rec = crafting_get_recipe(sorted[g_recipe_cursor]);
                 if (rec) {
-                    draw_inset_panel(r, rx - 3, 344, 268, 92, 235);
-                    font_draw_text_shadow(r, rx + 4, 350, "Ingredients:", 1.0f, 255, 228, 136, 255);
+                    bool can = crafting_can_craft(&gs->player.inv, rec, ui->crafting_at_table);
+                    draw_inset_panel(r, rx - 2, 274, 280, 134, 238);
+                    font_draw_text_shadow(r, rx + 6, 281, "Recipe Formula:", 1.0f, 255, 228, 136, 255);
+
+                    /* Left side of formula: Ingredients */
                     for (int k = 0; k < rec->num_ingredients && k < MAX_RECIPE_INGREDIENTS; k++) {
                         const ItemDef *id_def = item_get_def(rec->ingredients[k].item);
                         int have = inventory_count_item(&gs->player.inv, rec->ingredients[k].item);
-                        float iy = 365.0f + (float)k * 17.0f;
-                        draw_item_icon_by_id(r, rec->ingredients[k].item, rx + 6, iy - 2, 14);
-                        char ing[64];
-                        snprintf(ing, sizeof(ing), "%s (%d/%d)",
+                        float iy = 298.0f + (float)k * 20.0f;
+                        draw_slot_box(r, rx + 6, iy, 17, false, false);
+                        draw_item_icon_by_id(r, rec->ingredients[k].item, rx + 8, iy + 2, 13);
+                        char ing[40];
+                        snprintf(ing, sizeof(ing), "%.11s %d/%d",
                                  (id_def && id_def->name) ? id_def->name : "?",
                                  have, rec->ingredients[k].count);
                         bool ok = (have >= rec->ingredients[k].count);
-                        font_draw_text_shadow(r, rx + 24, iy + 1, ing, 1.0f,
+                        font_draw_text_shadow(r, rx + 27, iy + 4, ing, 1.0f,
                                               ok ? 132 : 246, ok ? 245 : 122, ok ? 142 : 122, 255);
                     }
+
+                    /* Arrow ==> Output preview on right */
+                    font_draw_text_shadow(r, rx + 186, 326, "==>", 1.2f, 255, 226, 120, 255);
+                    draw_slot_box(r, rx + 222, 312, 36, can, false);
+                    draw_item_icon_by_id(r, rec->output_item, rx + 226, 316, 28);
+                    char out_qty[16];
+                    snprintf(out_qty, sizeof(out_qty), "x%d", rec->output_count);
+                    font_draw_text_shadow(r, rx + 230, 353, out_qty, 1.0f, 245, 248, 255, 255);
+
+                    /* Big Obvious Action Footer */
+                    renderer_draw_rect(r, rx + 4, 380, 268, 22,
+                                       can ? 36 : 72, can ? 132 : 52, can ? 58 : 30, 240);
+                    const char *cta = can ? "A: Craft now!" :
+                                      (rec->requires_table && !ui->crafting_at_table
+                                       ? "Needs Crafting Table" : "Need more materials");
+                    float cw = font_measure_width(cta, 1.15f);
+                    font_draw_text_shadow(r, rx + 4 + (268.0f - cw) * 0.5f, 386, cta, 1.15f,
+                                          can ? 235 : 255, can ? 255 : 210, can ? 225 : 125, 255);
                 }
+            }
+
+            /* Global Bottom Control Hint Bar */
+            font_draw_text_shadow(r, 32, 434, "D-Pad: Navigate   L1/R1: Switch Tab   A: Confirm/Craft   B/X: Close",
+                                  1.0f, 195, 206, 224, 255);
+
+            /* Toast banner inside inventory/crafting so craft feedback is immediately visible */
+            if (ui->toast_timer > 0.0f && ui->toast_text[0]) {
+                float tw = font_measure_width(ui->toast_text, 1.1f);
+                float tx = (CZ_SCREEN_W - tw) * 0.5f;
+                renderer_draw_rect(r, tx - 12, 412, tw + 24, 20, 24, 96, 46, 245);
+                renderer_draw_rect(r, tx - 12, 412, tw + 24, 1, 140, 245, 155, 255);
+                font_draw_text_shadow(r, tx, 417, ui->toast_text, 1.1f, 245, 255, 240, 255);
             }
             break;
         }
@@ -1113,8 +1241,10 @@ void menus_render(GameState *gs) {
             font_draw_text_shadow(r, 40, 96, info, 1.0f, 200, 245, 200, 255);
 
             static const char *act_names[ACT_COUNT] = {
-                "A", "B", "X", "Y", "L1", "R1", "L2", "R2",
-                "UP", "DOWN", "LEFT", "RIGHT", "SELECT(12)", "START(13)", "L3(14)", "R3(15)"
+                "A (b1)", "B (b0)", "X (b2)", "Y (b3)",
+                "L1 (b4)", "R1 (b5)", "L2 (b6)", "R2 (b7)",
+                "UP (b8)", "DOWN (b9)", "LEFT (b10)", "RIGHT (b11)",
+                "SELECT (12)", "START (13)", "L3 (14)", "R3 (15)"
             };
             for (int i = 0; i < ACT_COUNT; i++) {
                 int col = i % 4;
