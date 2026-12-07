@@ -184,7 +184,7 @@ static const int8_t s_face_norm[6][3] = {
 };
 
 static const float s_face_dir_shade[6] = {
-    1.00f, 0.56f, 0.74f, 0.74f, 0.86f, 0.86f
+    1.00f, 0.55f, 0.74f, 0.74f, 0.86f, 0.86f
 };
 
 /* Tangent vectors (u_dir, v_dir) for 4-neighbor AO per vertex */
@@ -217,6 +217,8 @@ static void emit_box(ChunkVertex *buf, int *vert_count, int max_verts,
     int16_t xs[2] = {(int16_t)(bx + min_x), (int16_t)(bx + max_x)};
     int16_t ys[2] = {(int16_t)(by + min_y), (int16_t)(by + max_y)};
     int16_t zs[2] = {(int16_t)(bz + min_z), (int16_t)(bz + max_z)};
+    uint8_t v_top = (uint8_t)(16 - max_y);
+    uint8_t v_bot = (uint8_t)(16 - min_y);
 
     for (int f = 0; f < 6; f++) {
         uint8_t tile = (f == 0) ? tile_top : (f == 1) ? tile_bot : tile_side;
@@ -227,7 +229,7 @@ static void emit_box(ChunkVertex *buf, int *vert_count, int max_verts,
             q[i].y = ys[s_face_pos[f][i][1] > 0 ? 1 : 0];
             q[i].z = zs[s_face_pos[f][i][2] > 0 ? 1 : 0];
             q[i].u = s_face_uv[f][i][0];
-            q[i].v = s_face_uv[f][i][1];
+            q[i].v = (f >= 2) ? (s_face_uv[f][i][1] == 0 ? v_top : v_bot) : s_face_uv[f][i][1];
             q[i].tile = tile;
             q[i].sky_light = sky;
             q[i].block_light = blk;
@@ -235,6 +237,66 @@ static void emit_box(ChunkVertex *buf, int *vert_count, int max_verts,
             q[i].r = r; q[i].g = g; q[i].b = b; q[i].a = a;
         }
         push_quad(buf, vert_count, max_verts, q, false);
+    }
+}
+
+/* Crisp 3D torch: tightly UV-mapped wooden stick + glowing flame tip + warm soft halo */
+static void emit_torch(ChunkVertex *opq_buf, int *opq_cnt,
+                       ChunkVertex *trn_buf, int *trn_cnt,
+                       int max_verts, int lx, int ly, int lz, uint8_t tile) {
+    int16_t bx = (int16_t)(lx * 16);
+    int16_t by = (int16_t)(ly * 16);
+    int16_t bz = (int16_t)(lz * 16);
+
+    /* 1. Solid 2x10x2 torch shaft + flame core mapped strictly to center pixels u=7..9, v=4..16 */
+    int16_t xs[2] = {(int16_t)(bx + 7), (int16_t)(bx + 9)};
+    int16_t ys[2] = {(int16_t)(by + 0), (int16_t)(by + 11)};
+    int16_t zs[2] = {(int16_t)(bz + 7), (int16_t)(bz + 9)};
+    for (int f = 0; f < 6; f++) {
+        uint8_t shade = (f == 0) ? 255 : (uint8_t)(s_face_dir_shade[f] * 255.0f);
+        ChunkVertex q[4];
+        for (int i = 0; i < 4; i++) {
+            q[i].x = xs[s_face_pos[f][i][0] > 0 ? 1 : 0];
+            q[i].y = ys[s_face_pos[f][i][1] > 0 ? 1 : 0];
+            q[i].z = zs[s_face_pos[f][i][2] > 0 ? 1 : 0];
+            if (f == 0) {
+                /* Top glowing white-yellow flame cap */
+                q[i].u = (s_face_uv[f][i][0] == 0) ? 7 : 9;
+                q[i].v = (s_face_uv[f][i][1] == 0) ? 4 : 6;
+            } else if (f == 1) {
+                q[i].u = (s_face_uv[f][i][0] == 0) ? 7 : 9;
+                q[i].v = (s_face_uv[f][i][1] == 0) ? 14 : 16;
+            } else {
+                q[i].u = (s_face_uv[f][i][0] == 0) ? 7 : 9;
+                q[i].v = (s_face_uv[f][i][1] == 0) ? 4 : 16;
+            }
+            q[i].tile = tile;
+            q[i].sky_light = 15;
+            q[i].block_light = 15;
+            q[i].shade = shade;
+            q[i].r = 255; q[i].g = 255; q[i].b = 255; q[i].a = 255;
+        }
+        push_quad(opq_buf, opq_cnt, max_verts, q, false);
+    }
+
+    /* 2. Soft emissive outer flame halo around tip (tile 0 solid white tinted warm amber) */
+    int16_t hxs[2] = {(int16_t)(bx + 6), (int16_t)(bx + 10)};
+    int16_t hys[2] = {(int16_t)(by + 9), (int16_t)(by + 13)};
+    int16_t hzs[2] = {(int16_t)(bz + 6), (int16_t)(bz + 10)};
+    for (int f = 0; f < 6; f++) {
+        ChunkVertex q[4];
+        for (int i = 0; i < 4; i++) {
+            q[i].x = hxs[s_face_pos[f][i][0] > 0 ? 1 : 0];
+            q[i].y = hys[s_face_pos[f][i][1] > 0 ? 1 : 0];
+            q[i].z = hzs[s_face_pos[f][i][2] > 0 ? 1 : 0];
+            q[i].u = 8; q[i].v = 8;
+            q[i].tile = 0;
+            q[i].sky_light = 15;
+            q[i].block_light = 15;
+            q[i].shade = 255;
+            q[i].r = 255; q[i].g = 196; q[i].b = 64; q[i].a = 115;
+        }
+        push_quad(trn_buf, trn_cnt, max_verts, q, false);
     }
 }
 
@@ -328,10 +390,8 @@ void mesher_build_section(const World *w, Chunk *c, int sec_y, bool ao_enabled) 
                     continue;
                 }
                 if (def->shape == RENDER_SHAPE_TORCH) {
-                    emit_box(s_trans_verts, &trn_verts, MAX_VERTS_PER_PASS,
-                             lx, ly, lz, 7, 0, 7, 9, 10, 9,
-                             def->tile_top, def->tile_side, def->tile_bottom,
-                             15, 14, 255, 255, 255, 255);
+                    emit_torch(s_opaque_verts, &opq_verts, s_trans_verts, &trn_verts,
+                               MAX_VERTS_PER_PASS, lx, ly, lz, def->tile_side);
                     continue;
                 }
                 if (def->shape == RENDER_SHAPE_SLAB || def->shape == RENDER_SHAPE_BED) {

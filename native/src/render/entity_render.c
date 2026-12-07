@@ -222,9 +222,13 @@ static void render_mob(Renderer *r, const Mob *m, float sky_bright) {
 
     switch (m->type) {
         case MOB_PIG: {
-            cr = (uint8_t)(242 * r_mod / 255); cg = (uint8_t)(162 * g_mod / 255); cb = (uint8_t)(166 * b_mod / 255);
+            cr = (uint8_t)(244 * r_mod / 255); cg = (uint8_t)(164 * g_mod / 255); cb = (uint8_t)(168 * b_mod / 255);
             push_voxel_box(r, m->x, m->y, m->z, yaw, 0, 0.55f, 0, 0, -0.28f, -0.20f, -0.40f, 0.28f, 0.22f, 0.40f, 0, cr, cg, cb, 255);
             push_voxel_box(r, m->x, m->y, m->z, yaw, 0, 0.68f, 0.48f, 0, -0.20f, -0.18f, -0.18f, 0.20f, 0.18f, 0.18f, 0, cr, cg, cb, 255);
+            /* Snout + dark eyes */
+            push_voxel_box(r, m->x, m->y, m->z, yaw, 0, 0.63f, 0.68f, 0, -0.11f, -0.07f, -0.04f, 0.11f, 0.06f, 0.04f, 0, (uint8_t)(232 * r_mod / 255), (uint8_t)(132 * g_mod / 255), (uint8_t)(142 * b_mod / 255), 255);
+            push_voxel_box(r, m->x, m->y, m->z, yaw, -0.13f, 0.72f, 0.66f, 0, -0.04f, -0.03f, -0.01f, 0.04f, 0.03f, 0.02f, 0, 28, 24, 24, 255);
+            push_voxel_box(r, m->x, m->y, m->z, yaw,  0.13f, 0.72f, 0.66f, 0, -0.04f, -0.03f, -0.01f, 0.04f, 0.03f, 0.02f, 0, 28, 24, 24, 255);
             push_voxel_box(r, m->x, m->y, m->z, yaw, -0.18f, 0.36f,  0.26f,  swing, -0.09f, -0.36f, -0.09f, 0.09f, 0, 0.09f, 0, cr, cg, cb, 255);
             push_voxel_box(r, m->x, m->y, m->z, yaw,  0.18f, 0.36f,  0.26f, -swing, -0.09f, -0.36f, -0.09f, 0.09f, 0, 0.09f, 0, cr, cg, cb, 255);
             push_voxel_box(r, m->x, m->y, m->z, yaw, -0.18f, 0.36f, -0.26f, -swing, -0.09f, -0.36f, -0.09f, 0.09f, 0, 0.09f, 0, cr, cg, cb, 255);
@@ -232,9 +236,16 @@ static void render_mob(Renderer *r, const Mob *m, float sky_bright) {
             break;
         }
         case MOB_COW: {
-            cr = (uint8_t)(108 * r_mod / 255); cg = (uint8_t)(78 * g_mod / 255); cb = (uint8_t)(56 * b_mod / 255);
+            cr = (uint8_t)(104 * r_mod / 255); cg = (uint8_t)(72 * g_mod / 255); cb = (uint8_t)(52 * b_mod / 255);
+            uint8_t wr = (uint8_t)(228 * r_mod / 255), wg = (uint8_t)(224 * g_mod / 255), wb = (uint8_t)(218 * b_mod / 255);
             push_voxel_box(r, m->x, m->y, m->z, yaw, 0, 0.85f, 0, 0, -0.34f, -0.28f, -0.52f, 0.34f, 0.28f, 0.52f, 0, cr, cg, cb, 255);
+            /* White cow spot + horns + muzzle + eyes */
+            push_voxel_box(r, m->x, m->y, m->z, yaw, 0, 0.90f, -0.10f, 0, -0.35f, -0.14f, -0.22f, 0.35f, 0.24f, 0.14f, 0, wr, wg, wb, 255);
             push_voxel_box(r, m->x, m->y, m->z, yaw, 0, 1.00f, 0.60f, 0, -0.22f, -0.20f, -0.18f, 0.22f, 0.20f, 0.18f, 0, cr, cg, cb, 255);
+            push_voxel_box(r, m->x, m->y, m->z, yaw, -0.22f, 1.18f, 0.58f, 0, -0.05f, -0.04f, -0.04f, 0.05f, 0.12f, 0.04f, 0, wr, wg, wb, 255);
+            push_voxel_box(r, m->x, m->y, m->z, yaw,  0.22f, 1.18f, 0.58f, 0, -0.05f, -0.04f, -0.04f, 0.05f, 0.12f, 0.04f, 0, wr, wg, wb, 255);
+            push_voxel_box(r, m->x, m->y, m->z, yaw, -0.13f, 1.05f, 0.78f, 0, -0.04f, -0.03f, -0.01f, 0.04f, 0.03f, 0.02f, 0, 24, 20, 20, 255);
+            push_voxel_box(r, m->x, m->y, m->z, yaw,  0.13f, 1.05f, 0.78f, 0, -0.04f, -0.03f, -0.01f, 0.04f, 0.03f, 0.02f, 0, 24, 20, 20, 255);
             push_voxel_box(r, m->x, m->y, m->z, yaw, -0.22f, 0.58f,  0.38f,  swing, -0.10f, -0.58f, -0.10f, 0.10f, 0, 0.10f, 0, cr, cg, cb, 255);
             push_voxel_box(r, m->x, m->y, m->z, yaw,  0.22f, 0.58f,  0.38f, -swing, -0.10f, -0.58f, -0.10f, 0.10f, 0, 0.10f, 0, cr, cg, cb, 255);
             push_voxel_box(r, m->x, m->y, m->z, yaw, -0.22f, 0.58f, -0.38f, -swing, -0.10f, -0.58f, -0.10f, 0.10f, 0, 0.10f, 0, cr, cg, cb, 255);
@@ -242,13 +253,16 @@ static void render_mob(Renderer *r, const Mob *m, float sky_bright) {
             break;
         }
         case MOB_SHEEP: {
-            cr = (uint8_t)(238 * r_mod / 255); cg = (uint8_t)(236 * g_mod / 255); cb = (uint8_t)(232 * b_mod / 255);
-            push_voxel_box(r, m->x, m->y, m->z, yaw, 0, 0.72f, 0, 0, -0.32f, -0.24f, -0.44f, 0.32f, 0.24f, 0.44f, 0, cr, cg, cb, 255);
-            push_voxel_box(r, m->x, m->y, m->z, yaw, 0, 0.85f, 0.50f, 0, -0.18f, -0.16f, -0.18f, 0.18f, 0.16f, 0.18f, 0, (uint8_t)(210 * r_mod / 255), (uint8_t)(180 * g_mod / 255), (uint8_t)(158 * b_mod / 255), 255);
-            push_voxel_box(r, m->x, m->y, m->z, yaw, -0.20f, 0.48f,  0.30f,  swing, -0.09f, -0.48f, -0.09f, 0.09f, 0, 0.09f, 0, cr, cg, cb, 255);
-            push_voxel_box(r, m->x, m->y, m->z, yaw,  0.20f, 0.48f,  0.30f, -swing, -0.09f, -0.48f, -0.09f, 0.09f, 0, 0.09f, 0, cr, cg, cb, 255);
-            push_voxel_box(r, m->x, m->y, m->z, yaw, -0.20f, 0.48f, -0.30f, -swing, -0.09f, -0.48f, -0.09f, 0.09f, 0, 0.09f, 0, cr, cg, cb, 255);
-            push_voxel_box(r, m->x, m->y, m->z, yaw,  0.20f, 0.48f, -0.30f,  swing, -0.09f, -0.48f, -0.09f, 0.09f, 0, 0.09f, 0, cr, cg, cb, 255);
+            cr = (uint8_t)(242 * r_mod / 255); cg = (uint8_t)(240 * g_mod / 255); cb = (uint8_t)(236 * b_mod / 255);
+            uint8_t fr = (uint8_t)(208 * r_mod / 255), fg = (uint8_t)(176 * g_mod / 255), fb = (uint8_t)(154 * b_mod / 255);
+            push_voxel_box(r, m->x, m->y, m->z, yaw, 0, 0.72f, 0, 0, -0.32f, -0.24f, -0.44f, 0.32f, 0.24f, 0.44f, 64, cr, cg, cb, 255);
+            push_voxel_box(r, m->x, m->y, m->z, yaw, 0, 0.85f, 0.50f, 0, -0.18f, -0.16f, -0.18f, 0.18f, 0.16f, 0.18f, 0, fr, fg, fb, 255);
+            push_voxel_box(r, m->x, m->y, m->z, yaw, -0.10f, 0.88f, 0.68f, 0, -0.03f, -0.03f, -0.01f, 0.03f, 0.03f, 0.02f, 0, 26, 24, 24, 255);
+            push_voxel_box(r, m->x, m->y, m->z, yaw,  0.10f, 0.88f, 0.68f, 0, -0.03f, -0.03f, -0.01f, 0.03f, 0.03f, 0.02f, 0, 26, 24, 24, 255);
+            push_voxel_box(r, m->x, m->y, m->z, yaw, -0.20f, 0.48f,  0.30f,  swing, -0.09f, -0.48f, -0.09f, 0.09f, 0, 0.09f, 0, fr, fg, fb, 255);
+            push_voxel_box(r, m->x, m->y, m->z, yaw,  0.20f, 0.48f,  0.30f, -swing, -0.09f, -0.48f, -0.09f, 0.09f, 0, 0.09f, 0, fr, fg, fb, 255);
+            push_voxel_box(r, m->x, m->y, m->z, yaw, -0.20f, 0.48f, -0.30f, -swing, -0.09f, -0.48f, -0.09f, 0.09f, 0, 0.09f, 0, fr, fg, fb, 255);
+            push_voxel_box(r, m->x, m->y, m->z, yaw,  0.20f, 0.48f, -0.30f,  swing, -0.09f, -0.48f, -0.09f, 0.09f, 0, 0.09f, 0, fr, fg, fb, 255);
             break;
         }
         case MOB_CHICKEN: {
@@ -256,6 +270,9 @@ static void render_mob(Renderer *r, const Mob *m, float sky_bright) {
             push_voxel_box(r, m->x, m->y, m->z, yaw, 0, 0.40f, 0, 0, -0.18f, -0.14f, -0.22f, 0.18f, 0.14f, 0.22f, 0, cr, cg, cb, 255);
             push_voxel_box(r, m->x, m->y, m->z, yaw, 0, 0.58f, 0.20f, 0, -0.11f, -0.12f, -0.10f, 0.11f, 0.12f, 0.10f, 0, cr, cg, cb, 255);
             push_voxel_box(r, m->x, m->y, m->z, yaw, 0, 0.56f, 0.33f, 0, -0.08f, -0.04f, -0.05f, 0.08f, 0.04f, 0.05f, 0, 238, 172, 42, 255);
+            push_voxel_box(r, m->x, m->y, m->z, yaw, 0, 0.49f, 0.31f, 0, -0.04f, -0.05f, -0.03f, 0.04f, 0.02f, 0.03f, 0, 212, 34, 34, 255);
+            push_voxel_box(r, m->x, m->y, m->z, yaw, -0.07f, 0.62f, 0.30f, 0, -0.02f, -0.02f, -0.01f, 0.02f, 0.02f, 0.02f, 0, 20, 20, 20, 255);
+            push_voxel_box(r, m->x, m->y, m->z, yaw,  0.07f, 0.62f, 0.30f, 0, -0.02f, -0.02f, -0.01f, 0.02f, 0.02f, 0.02f, 0, 20, 20, 20, 255);
             push_voxel_box(r, m->x, m->y, m->z, yaw, -0.09f, 0.26f, 0,  swing, -0.03f, -0.26f, -0.03f, 0.03f, 0, 0.03f, 0, 238, 172, 42, 255);
             push_voxel_box(r, m->x, m->y, m->z, yaw,  0.09f, 0.26f, 0, -swing, -0.03f, -0.26f, -0.03f, 0.03f, 0, 0.03f, 0, 238, 172, 42, 255);
             break;
@@ -265,6 +282,9 @@ static void render_mob(Renderer *r, const Mob *m, float sky_bright) {
             uint8_t sr = (uint8_t)(48 * r_mod / 255), sg = (uint8_t)(142 * g_mod / 255), sb = (uint8_t)(152 * b_mod / 255);
             uint8_t pr = (uint8_t)(52 * r_mod / 255), pg = (uint8_t)(64 * g_mod / 255), pb = (uint8_t)(138 * b_mod / 255);
             push_voxel_box(r, m->x, m->y, m->z, yaw, 0, 1.56f, 0, 0, -0.24f, -0.24f, -0.24f, 0.24f, 0.24f, 0.24f, 0, hr, hg, hb, 255);
+            /* Zombie dark hollow eyes */
+            push_voxel_box(r, m->x, m->y, m->z, yaw, -0.10f, 1.58f, 0.24f, 0, -0.05f, -0.03f, -0.01f, 0.05f, 0.03f, 0.02f, 0, 22, 28, 22, 255);
+            push_voxel_box(r, m->x, m->y, m->z, yaw,  0.10f, 1.58f, 0.24f, 0, -0.05f, -0.03f, -0.01f, 0.05f, 0.03f, 0.02f, 0, 22, 28, 22, 255);
             push_voxel_box(r, m->x, m->y, m->z, yaw, 0, 0.96f, 0, 0, -0.24f, -0.36f, -0.13f, 0.24f, 0.36f, 0.13f, 0, sr, sg, sb, 255);
             push_voxel_box(r, m->x, m->y, m->z, yaw, -0.35f, 1.24f, 0, -1.35f, -0.11f, -0.34f, -0.11f, 0.11f, 0, 0.11f, 0, hr, hg, hb, 255);
             push_voxel_box(r, m->x, m->y, m->z, yaw,  0.35f, 1.24f, 0, -1.35f, -0.11f, -0.34f, -0.11f, 0.11f, 0, 0.11f, 0, hr, hg, hb, 255);
@@ -275,6 +295,10 @@ static void render_mob(Renderer *r, const Mob *m, float sky_bright) {
         case MOB_SKELETON: {
             cr = (uint8_t)(222 * r_mod / 255); cg = (uint8_t)(220 * g_mod / 255); cb = (uint8_t)(212 * b_mod / 255);
             push_voxel_box(r, m->x, m->y, m->z, yaw, 0, 1.56f, 0, 0, -0.22f, -0.22f, -0.22f, 0.22f, 0.22f, 0.22f, 0, cr, cg, cb, 255);
+            /* Skull eye sockets + mouth */
+            push_voxel_box(r, m->x, m->y, m->z, yaw, -0.09f, 1.58f, 0.22f, 0, -0.04f, -0.04f, -0.01f, 0.04f, 0.04f, 0.02f, 0, 26, 26, 30, 255);
+            push_voxel_box(r, m->x, m->y, m->z, yaw,  0.09f, 1.58f, 0.22f, 0, -0.04f, -0.04f, -0.01f, 0.04f, 0.04f, 0.02f, 0, 26, 26, 30, 255);
+            push_voxel_box(r, m->x, m->y, m->z, yaw,  0.00f, 1.44f, 0.22f, 0, -0.10f, -0.03f, -0.01f, 0.10f, 0.03f, 0.02f, 0, 42, 42, 46, 255);
             push_voxel_box(r, m->x, m->y, m->z, yaw, 0, 0.96f, 0, 0, -0.20f, -0.36f, -0.10f, 0.20f, 0.36f, 0.10f, 0, cr, cg, cb, 255);
             push_voxel_box(r, m->x, m->y, m->z, yaw, -0.28f, 1.24f, 0, -1.20f, -0.06f, -0.34f, -0.06f, 0.06f, 0, 0.06f, 0, cr, cg, cb, 255);
             push_voxel_box(r, m->x, m->y, m->z, yaw,  0.28f, 1.24f, 0, -1.20f, -0.06f, -0.34f, -0.06f, 0.06f, 0, 0.06f, 0, cr, cg, cb, 255);
@@ -289,6 +313,13 @@ static void render_mob(Renderer *r, const Mob *m, float sky_bright) {
             cg = flash ? 255 : (uint8_t)(174 * g_mod / 255);
             cb = flash ? 255 : (uint8_t)(66 * b_mod / 255);
             push_voxel_box(r, m->x, m->y, m->z, yaw, 0, 1.42f * swell, 0, 0, -0.23f * swell, -0.23f * swell, -0.23f * swell, 0.23f * swell, 0.23f * swell, 0.23f * swell, 0, cr, cg, cb, 255);
+            /* Iconic Creeper dark face (2 eyes + frown mouth) */
+            if (!flash) {
+                float fz = 0.23f * swell;
+                push_voxel_box(r, m->x, m->y, m->z, yaw, -0.10f * swell, 1.48f * swell, fz, 0, -0.05f, -0.05f, -0.01f, 0.05f, 0.05f, 0.02f, 0, 16, 22, 16, 255);
+                push_voxel_box(r, m->x, m->y, m->z, yaw,  0.10f * swell, 1.48f * swell, fz, 0, -0.05f, -0.05f, -0.01f, 0.05f, 0.05f, 0.02f, 0, 16, 22, 16, 255);
+                push_voxel_box(r, m->x, m->y, m->z, yaw,  0.00f,         1.35f * swell, fz, 0, -0.07f, -0.06f, -0.01f, 0.07f, 0.06f, 0.02f, 0, 16, 22, 16, 255);
+            }
             push_voxel_box(r, m->x, m->y, m->z, yaw, 0, 0.80f * swell, 0, 0, -0.22f * swell, -0.38f * swell, -0.14f * swell, 0.22f * swell, 0.38f * swell, 0.14f * swell, 0, cr, cg, cb, 255);
             push_voxel_box(r, m->x, m->y, m->z, yaw, -0.14f, 0.42f,  0.16f,  swing, -0.10f, -0.42f, -0.10f, 0.10f, 0, 0.10f, 0, cr, cg, cb, 255);
             push_voxel_box(r, m->x, m->y, m->z, yaw,  0.14f, 0.42f,  0.16f, -swing, -0.10f, -0.42f, -0.10f, 0.10f, 0, 0.10f, 0, cr, cg, cb, 255);
@@ -300,6 +331,9 @@ static void render_mob(Renderer *r, const Mob *m, float sky_bright) {
             cr = (uint8_t)(48 * r_mod / 255); cg = (uint8_t)(42 * g_mod / 255); cb = (uint8_t)(46 * b_mod / 255);
             push_voxel_box(r, m->x, m->y, m->z, yaw, 0, 0.42f, -0.15f, 0, -0.28f, -0.18f, -0.34f, 0.28f, 0.18f, 0.34f, 0, cr, cg, cb, 255);
             push_voxel_box(r, m->x, m->y, m->z, yaw, 0, 0.42f,  0.34f, 0, -0.22f, -0.16f, -0.18f, 0.22f, 0.16f, 0.18f, 0, cr, cg, cb, 255);
+            /* Glowing red spider eyes */
+            push_voxel_box(r, m->x, m->y, m->z, yaw, -0.10f, 0.46f, 0.52f, 0, -0.04f, -0.03f, -0.01f, 0.04f, 0.03f, 0.02f, 0, 248, 32, 32, 255);
+            push_voxel_box(r, m->x, m->y, m->z, yaw,  0.10f, 0.46f, 0.52f, 0, -0.04f, -0.03f, -0.01f, 0.04f, 0.03f, 0.02f, 0, 248, 32, 32, 255);
             for (int l = 0; l < 4; l++) {
                 float lz = -0.22f + (float)l * 0.16f;
                 float ls = (l % 2 == 0) ? swing : -swing;

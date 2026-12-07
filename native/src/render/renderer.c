@@ -48,12 +48,19 @@ extern void entity_render_all(Renderer *r, const GameState *gs, float sky_bright
 
 #define MAX_2D_QUADS 2048
 #define MAX_2D_VERTS (MAX_2D_QUADS * 6)
+#define MAX_VM_ITEM_VERTS 4096
 
 struct Renderer {
     int radius;
     bool ao;
     float res_scale;
     GLuint atlas_tex;
+    uint8_t *atlas_rgba;
+
+    /* Cached 3D extruded voxel mesh for held item/tool */
+    int cached_item_tile;
+    RenderVert3D item_mesh[MAX_VM_ITEM_VERTS];
+    int item_mesh_verts;
 
     /* Chunk shader */
     GLuint chunk_prog;
@@ -146,11 +153,12 @@ static const char *CHUNK_VS =
     "    float sky = (a_light.x / 15.0) * u_sky_bright;\n"
     "    float blk = a_light.y / 15.0;\n"
     "    vec3 lsky = vec3(sky * 0.96, sky * 0.98, sky) * u_sky_tint;\n"
-    "    vec3 lblk = vec3(blk * 1.0, blk * 0.78, blk * 0.45);\n"
-    "    vec3 light_rgb = max(max(lsky, lblk), vec3(0.065));\n"
+    "    vec3 lblk = vec3(blk * 1.08, blk * 0.80, blk * (0.28 + 0.24 * blk));\n"
+    "    vec3 light_rgb = min(max(max(lsky, lblk), vec3(0.065)), vec3(1.0));\n"
     "    v_color = vec4(a_color.rgb * light_rgb * a_shade, a_color.a);\n"
     "    float dist = length(wpos - u_cam_pos);\n"
-    "    v_fog = clamp((dist - u_fog_start) / max(u_fog_end - u_fog_start, 1.0), 0.0, 1.0);\n"
+    "    float ff = clamp((dist - u_fog_start) / max(u_fog_end - u_fog_start, 1.0), 0.0, 1.0);\n"
+    "    v_fog = ff * ff;\n"
     "}\n";
 
 static const char *CHUNK_FS =
@@ -310,10 +318,11 @@ Renderer *renderer_create(void) {
     r->ao = true;
     r->res_scale = 1.0f;
 
-    /* Generate and upload 256x256 crisp pixel-art atlas */
-    uint8_t *rgba = (uint8_t *)malloc(ATLAS_W * ATLAS_H * 4);
-    if (rgba) {
-        atlas_generate_rgba(rgba);
+    /* Generate and upload 256x256 crisp pixel-art atlas (retain RGBA for 3D item extrusion) */
+    r->cached_item_tile = -1;
+    r->atlas_rgba = (uint8_t *)malloc(ATLAS_W * ATLAS_H * 4);
+    if (r->atlas_rgba) {
+        atlas_generate_rgba(r->atlas_rgba);
         glGenTextures(1, &r->atlas_tex);
         glBindTexture(GL_TEXTURE_2D, r->atlas_tex);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
@@ -321,8 +330,7 @@ Renderer *renderer_create(void) {
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, ATLAS_W, ATLAS_H, 0,
-                     GL_RGBA, GL_UNSIGNED_BYTE, rgba);
-        free(rgba);
+                     GL_RGBA, GL_UNSIGNED_BYTE, r->atlas_rgba);
     }
 
     r->chunk_prog = link_program(CHUNK_VS, CHUNK_FS);
@@ -362,6 +370,7 @@ void renderer_destroy(Renderer *r) {
     if (r->chunk_prog) glDeleteProgram(r->chunk_prog);
     if (r->basic_prog) glDeleteProgram(r->basic_prog);
     if (r->atlas_tex) glDeleteTextures(1, &r->atlas_tex);
+    free(r->atlas_rgba);
     free(r);
 }
 
@@ -500,118 +509,288 @@ static void draw_crack_overlay(Renderer *r, int32_t bx, int32_t by, int32_t bz, 
     renderer_draw_3d_tris(r, verts, 36);
 }
 
+/* Push a 3D viewmodel box transformed by (rx, ry, rz) + translation (ox, oy, oz) */
+static void vm_push_box(RenderVert3D *out, int *cnt, int max_v,
+                        float ox, float oy, float oz,
+                        float rx, float ry, float rz,
+                        float bx0, float by0, float bz0,
+                        float bx1, float by1, float bz1,
+                        uint8_t t_top, uint8_t t_side, uint8_t t_front, uint8_t t_bot,
+                        float light_r, float light_g, float light_b,
+                        uint8_t br, uint8_t bg, uint8_t bb, uint8_t ba) {
+    if (*cnt + 36 > max_v) return;
+    float cx = cosf(rx), sx = sinf(rx);
+    float cy = cosf(ry), sy = sinf(ry);
+    float cz = cosf(rz), sz = sinf(rz);
+
+    float xs[2] = {bx0, bx1}, ys[2] = {by0, by1}, zs[2] = {bz0, bz1};
+    static const int f[6][4][3] = {
+        {{0,1,0},{0,1,1},{1,1,1},{1,1,0}}, /* +Y top */
+        {{0,0,0},{1,0,0},{1,0,1},{0,0,1}}, /* -Y bot */
+        {{1,0,1},{1,0,0},{1,1,0},{1,1,1}}, /* +X */
+        {{0,0,0},{0,0,1},{0,1,1},{0,1,0}}, /* -X */
+        {{0,0,1},{1,0,1},{1,1,1},{0,1,1}}, /* +Z front */
+        {{1,0,0},{0,0,0},{0,1,0},{1,1,0}}  /* -Z */
+    };
+    static const float fshade[6] = {1.00f, 0.56f, 0.78f, 0.84f, 0.92f, 0.72f};
+
+    for (int side = 0; side < 6; side++) {
+        uint8_t t = (side == 0) ? t_top : (side == 1) ? t_bot :
+                    (side == 4 && t_front != 0) ? t_front : t_side;
+        float u0 = 0.03125f, v0 = 0.03125f, u1 = 0.03125f, v1 = 0.03125f;
+        if (t != 0) {
+            u0 = (float)(t % ATLAS_COLS) * 0.0625f;
+            v0 = (float)(t / ATLAS_COLS) * 0.0625f;
+            u1 = u0 + 0.0625f;
+            v1 = v0 + 0.0625f;
+        }
+        uint8_t cr = (uint8_t)cz_clampf((float)br * fshade[side] * light_r, 0.0f, 255.0f);
+        uint8_t cg = (uint8_t)cz_clampf((float)bg * fshade[side] * light_g, 0.0f, 255.0f);
+        uint8_t cb = (uint8_t)cz_clampf((float)bb * fshade[side] * light_b, 0.0f, 255.0f);
+
+        RenderVert3D q[4];
+        for (int i = 0; i < 4; i++) {
+            float lx = xs[f[side][i][0]];
+            float ly = ys[f[side][i][1]];
+            float lz = zs[f[side][i][2]];
+            /* Rotate Z -> X -> Y */
+            float x1 = lx * cz - ly * sz;
+            float y1 = lx * sz + ly * cz;
+            float y2 = y1 * cx - lz * sx;
+            float z2 = y1 * sx + lz * cx;
+            float x3 = x1 * cy + z2 * sy;
+            float z3 = -x1 * sy + z2 * cy;
+            float u = (i == 0 || i == 3) ? u0 : u1;
+            float v = (i >= 2) ? v0 : v1;
+            q[i] = (RenderVert3D){ox + x3, oy + y2, oz + z3, u, v, cr, cg, cb, ba};
+        }
+        out[(*cnt)++] = q[0]; out[(*cnt)++] = q[1]; out[(*cnt)++] = q[2];
+        out[(*cnt)++] = q[0]; out[(*cnt)++] = q[2]; out[(*cnt)++] = q[3];
+    }
+}
+
+static inline bool atlas_px_opaque(const uint8_t *rgba, int tile, int x, int y) {
+    if (!rgba || x < 0 || x >= 16 || y < 0 || y >= 16) return false;
+    int tx = (tile % ATLAS_COLS) * ATLAS_TILE_PX + x;
+    int ty = (tile / ATLAS_COLS) * ATLAS_TILE_PX + y;
+    return rgba[(ty * ATLAS_W + tx) * 4 + 3] >= 128;
+}
+
+static void vm_push_quad_raw(RenderVert3D *out, int *cnt, int max_v,
+                             RenderVert3D a, RenderVert3D b, RenderVert3D c, RenderVert3D d) {
+    if (*cnt + 6 > max_v) return;
+    out[(*cnt)++] = a; out[(*cnt)++] = b; out[(*cnt)++] = c;
+    out[(*cnt)++] = a; out[(*cnt)++] = c; out[(*cnt)++] = d;
+}
+
+/* Extrude a 16x16 pixel-art atlas tile into a crisp 3D voxel mesh (cached per tile) */
+static void build_extruded_item_mesh(Renderer *r, uint8_t tile) {
+    if (!r || !r->atlas_rgba) return;
+    if (r->cached_item_tile == (int)tile) return;
+    r->cached_item_tile = (int)tile;
+    r->item_mesh_verts = 0;
+
+    const float px_sz = 1.0f / 16.0f;
+    const float z0 = -0.042f, z1 = 0.042f;
+    const float uv = 0.03125f;
+
+    for (int py = 0; py < 16; py++) {
+        for (int px = 0; px < 16; px++) {
+            if (!atlas_px_opaque(r->atlas_rgba, tile, px, py)) continue;
+            int tx = (tile % ATLAS_COLS) * ATLAS_TILE_PX + px;
+            int ty = (tile / ATLAS_COLS) * ATLAS_TILE_PX + py;
+            const uint8_t *p = &r->atlas_rgba[(ty * ATLAS_W + tx) * 4];
+            uint8_t cr = p[0], cg = p[1], cb = p[2];
+
+            /* Local item coordinates: X in [-0.5, 0.5], Y flipped so py=0 is top (+0.5) */
+            float x0 = -0.5f + (float)px * px_sz;
+            float x1 = x0 + px_sz;
+            float y1 =  0.5f - (float)py * px_sz;
+            float y0 = y1 - px_sz;
+
+            /* Front (+Z) & Back (-Z) faces */
+            vm_push_quad_raw(r->item_mesh, &r->item_mesh_verts, MAX_VM_ITEM_VERTS,
+                (RenderVert3D){x0,y0,z1,uv,uv,cr,cg,cb,255},
+                (RenderVert3D){x1,y0,z1,uv,uv,cr,cg,cb,255},
+                (RenderVert3D){x1,y1,z1,uv,uv,cr,cg,cb,255},
+                (RenderVert3D){x0,y1,z1,uv,uv,cr,cg,cb,255});
+
+            uint8_t br = (uint8_t)((int)cr * 78 / 100);
+            uint8_t bg = (uint8_t)((int)cg * 78 / 100);
+            uint8_t bb = (uint8_t)((int)cb * 78 / 100);
+            vm_push_quad_raw(r->item_mesh, &r->item_mesh_verts, MAX_VM_ITEM_VERTS,
+                (RenderVert3D){x1,y0,z0,uv,uv,br,bg,bb,255},
+                (RenderVert3D){x0,y0,z0,uv,uv,br,bg,bb,255},
+                (RenderVert3D){x0,y1,z0,uv,uv,br,bg,bb,255},
+                (RenderVert3D){x1,y1,z0,uv,uv,br,bg,bb,255});
+
+            /* Extruded side edges only where neighbor pixel is transparent */
+            if (!atlas_px_opaque(r->atlas_rgba, tile, px - 1, py)) {
+                uint8_t sr = (uint8_t)((int)cr * 74 / 100), sg = (uint8_t)((int)cg * 74 / 100), sb = (uint8_t)((int)cb * 74 / 100);
+                vm_push_quad_raw(r->item_mesh, &r->item_mesh_verts, MAX_VM_ITEM_VERTS,
+                    (RenderVert3D){x0,y0,z0,uv,uv,sr,sg,sb,255},
+                    (RenderVert3D){x0,y0,z1,uv,uv,sr,sg,sb,255},
+                    (RenderVert3D){x0,y1,z1,uv,uv,sr,sg,sb,255},
+                    (RenderVert3D){x0,y1,z0,uv,uv,sr,sg,sb,255});
+            }
+            if (!atlas_px_opaque(r->atlas_rgba, tile, px + 1, py)) {
+                uint8_t sr = (uint8_t)((int)cr * 84 / 100), sg = (uint8_t)((int)cg * 84 / 100), sb = (uint8_t)((int)cb * 84 / 100);
+                vm_push_quad_raw(r->item_mesh, &r->item_mesh_verts, MAX_VM_ITEM_VERTS,
+                    (RenderVert3D){x1,y0,z1,uv,uv,sr,sg,sb,255},
+                    (RenderVert3D){x1,y0,z0,uv,uv,sr,sg,sb,255},
+                    (RenderVert3D){x1,y1,z0,uv,uv,sr,sg,sb,255},
+                    (RenderVert3D){x1,y1,z1,uv,uv,sr,sg,sb,255});
+            }
+            if (!atlas_px_opaque(r->atlas_rgba, tile, px, py - 1)) {
+                uint8_t tr = (uint8_t)((int)cr * 95 / 100), tg = (uint8_t)((int)cg * 95 / 100), tb = (uint8_t)((int)cb * 95 / 100);
+                vm_push_quad_raw(r->item_mesh, &r->item_mesh_verts, MAX_VM_ITEM_VERTS,
+                    (RenderVert3D){x0,y1,z0,uv,uv,tr,tg,tb,255},
+                    (RenderVert3D){x0,y1,z1,uv,uv,tr,tg,tb,255},
+                    (RenderVert3D){x1,y1,z1,uv,uv,tr,tg,tb,255},
+                    (RenderVert3D){x1,y1,z0,uv,uv,tr,tg,tb,255});
+            }
+            if (!atlas_px_opaque(r->atlas_rgba, tile, px, py + 1)) {
+                uint8_t dr = (uint8_t)((int)cr * 60 / 100), dg = (uint8_t)((int)cg * 60 / 100), db = (uint8_t)((int)cb * 60 / 100);
+                vm_push_quad_raw(r->item_mesh, &r->item_mesh_verts, MAX_VM_ITEM_VERTS,
+                    (RenderVert3D){x0,y0,z0,uv,uv,dr,dg,db,255},
+                    (RenderVert3D){x1,y0,z0,uv,uv,dr,dg,db,255},
+                    (RenderVert3D){x1,y0,z1,uv,uv,dr,dg,db,255},
+                    (RenderVert3D){x0,y0,z1,uv,uv,dr,dg,db,255});
+            }
+        }
+    }
+}
+
 static void draw_held_item(Renderer *r, const GameState *gs) {
+    static RenderVert3D vm_buf[MAX_VM_ITEM_VERTS + 256];
+    int vm_cnt = 0;
+
     const Player *p = &gs->player;
     const ItemStack *held = &p->inv.slots[p->inv.selected_hotbar];
     bool is_empty = (held->id == ITEM_NONE || held->count == 0);
     const ItemDef *idef = is_empty ? NULL : item_get_def(held->id);
-    bool is_block = (!is_empty && idef->places_block != BLOCK_AIR);
+    bool is_torch = (!is_empty && idef->places_block == BLOCK_TORCH);
+    bool is_block = (!is_empty && !is_torch && idef->places_block != BLOCK_AIR);
 
-    uint8_t tile_top = 0, tile_side = 0, tile_bot = 0;
-    if (!is_empty) {
-        if (is_block) {
-            const BlockDef *bdef = block_get_def(idef->places_block);
-            tile_top = bdef->tile_top;
-            tile_side = bdef->tile_side;
-            tile_bot = bdef->tile_bottom;
-        } else {
-            tile_side = idef->icon_tile;
-        }
-    }
+    /* Sample world lighting at player eye so hand/item blends naturally with day/night/torches */
+    uint8_t pl = world_get_light(gs->world, cz_floori(p->x), cz_floori(p->y + p->eye_height), cz_floori(p->z));
+    float sky_l = ((float)light_get_sky(pl) / 15.0f) * r->sky.sky_brightness;
+    float blk_l = (float)light_get_block(pl) / 15.0f;
+    if (is_torch && blk_l < 0.85f) blk_l = 0.85f;
+    float lr = cz_clampf(fmaxf(sky_l * r->sky.sky_tint[0], blk_l), 0.36f, 1.0f);
+    float lg = cz_clampf(fmaxf(sky_l * r->sky.sky_tint[1], blk_l * 0.82f), 0.36f, 1.0f);
+    float lb = cz_clampf(fmaxf(sky_l * r->sky.sky_tint[2], blk_l * 0.55f), 0.38f, 1.0f);
 
-    float bob_x = cosf(p->step_dist * 1.5f) * 0.018f;
-    float bob_y = fabsf(sinf(p->step_dist * 1.5f)) * -0.025f;
-    float swing = (p->swing_timer > 0.0f) ? sinf(p->swing_timer * (float)M_PI * 3.5f) : 0.0f;
+    /* Figure-8 walk bob + snappy Minecraft mining/attack swing arc */
+    float bob_x = cosf(p->step_dist * 1.6f) * 0.022f;
+    float bob_y = fabsf(sinf(p->step_dist * 1.6f)) * -0.028f;
+    float sw_t = (p->swing_timer > 0.0f) ? cz_clampf(p->swing_timer * 3.5f, 0.0f, 1.0f) : 0.0f;
+    float swing = sinf(sw_t * (float)M_PI);
 
     Mat4 proj;
-    mat4_perspective(&proj, 60.0f, (float)CZ_SCREEN_W / (float)CZ_SCREEN_H, 0.05f, 10.0f);
+    mat4_perspective(&proj, 65.0f, (float)CZ_SCREEN_W / (float)CZ_SCREEN_H, 0.05f, 10.0f);
     r->cam.vp = proj;
 
+    /* 1. ALWAYS render the player's 3D right forearm + cyan shirt sleeve cuff */
+    float arm_ox = (is_empty ? 0.44f : 0.50f) + bob_x - swing * 0.24f;
+    float arm_oy = (is_empty ? -0.44f : -0.50f) + bob_y + swing * 0.06f;
+    float arm_oz = (is_empty ? -0.66f : -0.72f) - swing * 0.14f;
+    float arm_rx = (is_empty ? 0.42f : 0.36f) + swing * 0.78f;
+    float arm_ry = (is_empty ? -0.48f : -0.42f) - swing * 0.32f;
+    float arm_rz = 0.22f - swing * 0.25f;
+
+    /* Skin forearm */
+    vm_push_box(vm_buf, &vm_cnt, MAX_VM_ITEM_VERTS + 256,
+                arm_ox, arm_oy, arm_oz, arm_rx, arm_ry, arm_rz,
+                -0.088f, -0.088f, -0.26f, 0.088f, 0.088f, 0.16f,
+                0, 0, 0, 0, lr, lg, lb, 224, 174, 138, 255);
+    /* Teal/blue shirt sleeve cuff at rear of forearm */
+    vm_push_box(vm_buf, &vm_cnt, MAX_VM_ITEM_VERTS + 256,
+                arm_ox, arm_oy, arm_oz, arm_rx, arm_ry, arm_rz,
+                -0.096f, -0.096f, 0.14f, 0.096f, 0.096f, 0.34f,
+                0, 0, 0, 0, lr, lg, lb, 44, 152, 168, 255);
+
+    /* 2. Render held 3D Torch, 3D Block, or 3D Extruded Voxel Item gripped in hand */
+    if (is_torch) {
+        float tx = 0.38f + bob_x - swing * 0.22f;
+        float ty = -0.26f + bob_y + swing * 0.04f;
+        float tz = -0.68f - swing * 0.14f;
+        float trx = 0.12f + swing * 0.65f;
+        float try_a = -0.35f;
+        float trz = 0.14f;
+        /* Wooden torch shaft */
+        vm_push_box(vm_buf, &vm_cnt, MAX_VM_ITEM_VERTS + 256,
+                    tx, ty, tz, trx, try_a, trz,
+                    -0.026f, -0.16f, -0.026f, 0.026f, 0.09f, 0.026f,
+                    0, 0, 0, 0, lr, lg, lb, 146, 102, 52, 255);
+        /* Bright glowing ember & flame tip */
+        vm_push_box(vm_buf, &vm_cnt, MAX_VM_ITEM_VERTS + 256,
+                    tx, ty, tz, trx, try_a, trz,
+                    -0.030f, 0.09f, -0.030f, 0.030f, 0.155f, 0.030f,
+                    0, 0, 0, 0, 1.0f, 1.0f, 1.0f, 255, 224, 72, 255);
+        /* Soft translucent flame halo */
+        vm_push_box(vm_buf, &vm_cnt, MAX_VM_ITEM_VERTS + 256,
+                    tx, ty, tz, trx, try_a, trz,
+                    -0.052f, 0.08f, -0.052f, 0.052f, 0.185f, 0.052f,
+                    0, 0, 0, 0, 1.0f, 1.0f, 1.0f, 255, 172, 42, 110);
+    } else if (is_block) {
+        const BlockDef *bdef = block_get_def(idef->places_block);
+        float bx = 0.36f + bob_x - swing * 0.24f;
+        float by = -0.28f + bob_y - swing * 0.06f;
+        float bz = -0.72f - swing * 0.14f;
+        float brx = 0.24f + swing * 0.70f;
+        float bry = -0.72f - swing * 0.35f;
+        float brz = 0.08f;
+        vm_push_box(vm_buf, &vm_cnt, MAX_VM_ITEM_VERTS + 256,
+                    bx, by, bz, brx, bry, brz,
+                    -0.135f, -0.135f, -0.135f, 0.135f, 0.135f, 0.135f,
+                    bdef->tile_top, bdef->tile_side, bdef->tile_front, bdef->tile_bottom,
+                    lr, lg, lb, 255, 255, 255, 255);
+    } else if (!is_empty && idef->icon_tile != 0) {
+        /* 3D Extruded Pixel-Art Voxel Mesh gripped naturally in the player's hand */
+        build_extruded_item_mesh(r, idef->icon_tile);
+        bool is_tool = (idef->tool_type != TOOL_NONE);
+        float scale = is_tool ? 0.38f : 0.26f;
+        float ix = (is_tool ? 0.36f : 0.34f) + bob_x - swing * 0.28f;
+        float iy = (is_tool ? -0.22f : -0.28f) + bob_y - swing * 0.08f;
+        float iz = -0.68f - swing * 0.16f;
+        float irx = (is_tool ? 0.10f : 0.18f) + swing * 0.95f;
+        float iry = (is_tool ? -0.58f : -0.45f) - swing * 0.35f;
+        float irz = (is_tool ? -0.18f : 0.08f) + swing * 0.40f;
+
+        float cx = cosf(irx), sx = sinf(irx);
+        float cy = cosf(iry), sy = sinf(iry);
+        float cz = cosf(irz), sz = sinf(irz);
+
+        int n = r->item_mesh_verts;
+        if (vm_cnt + n > MAX_VM_ITEM_VERTS + 256) n = (MAX_VM_ITEM_VERTS + 256) - vm_cnt;
+        for (int i = 0; i < n; i++) {
+            RenderVert3D v = r->item_mesh[i];
+            float lx = v.x * scale, ly = v.y * scale, lz = v.z * scale;
+            float x1 = lx * cz - ly * sz;
+            float y1 = lx * sz + ly * cz;
+            float y2 = y1 * cx - lz * sx;
+            float z2 = y1 * sx + lz * cx;
+            float x3 = x1 * cy + z2 * sy;
+            float z3 = -x1 * sy + z2 * cy;
+            v.x = ix + x3;
+            v.y = iy + y2;
+            v.z = iz + z3;
+            v.r = (uint8_t)cz_clampf((float)v.r * lr, 0.0f, 255.0f);
+            v.g = (uint8_t)cz_clampf((float)v.g * lg, 0.0f, 255.0f);
+            v.b = (uint8_t)cz_clampf((float)v.b * lb, 0.0f, 255.0f);
+            vm_buf[vm_cnt++] = v;
+        }
+    }
+
     glClear(GL_DEPTH_BUFFER_BIT);
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_LESS);
+    glEnable(GL_CULL_FACE);
+    glCullFace(GL_BACK);
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-
-    if (is_empty || is_block) {
-        /* 3D voxel arm (compact forearm) or 3D mini-block in bottom-right */
-        float sx = is_empty ? 0.11f : 0.13f;
-        float sy = is_empty ? 0.11f : 0.13f;
-        float sz = is_empty ? 0.36f : 0.13f;
-        float ox = (is_empty ? 0.42f : 0.40f) + bob_x - swing * 0.18f;
-        float oy = (is_empty ? -0.38f : -0.34f) + bob_y - swing * 0.14f;
-        float oz = -0.68f - swing * 0.16f;
-
-        float ry = is_empty ? -0.45f : -0.65f;
-        float rx = (is_empty ? 0.38f : 0.25f) + swing * 0.65f;
-        float cy = cosf(ry), siny = sinf(ry);
-        float cx = cosf(rx), sinx = sinf(rx);
-
-        float xs[2] = {-sx, sx}, ys[2] = {-sy, sy}, zs[2] = {-sz, sz};
-        static const int f[6][4][3] = {
-            {{0,1,0},{0,1,1},{1,1,1},{1,1,0}},
-            {{0,0,0},{1,0,0},{1,0,1},{0,0,1}},
-            {{1,0,1},{1,0,0},{1,1,0},{1,1,1}},
-            {{0,0,0},{0,0,1},{0,1,1},{0,1,0}},
-            {{0,0,1},{1,0,1},{1,1,1},{0,1,1}},
-            {{1,0,0},{0,0,0},{0,1,0},{1,1,0}}
-        };
-        static const float fshade[6] = {1.0f, 0.58f, 0.76f, 0.76f, 0.88f, 0.88f};
-        uint8_t br = is_empty ? 228 : 255;
-        uint8_t bg = is_empty ? 176 : 255;
-        uint8_t bb = is_empty ? 142 : 255;
-
-        RenderVert3D verts[36];
-        int idx = 0;
-        for (int side = 0; side < 6; side++) {
-            uint8_t t = is_empty ? 0 : ((side == 0) ? tile_top : (side == 1) ? tile_bot : tile_side);
-            float u0 = 0.03125f, v0 = 0.03125f, u1 = 0.03125f, v1 = 0.03125f;
-            if (t != 0) {
-                u0 = (float)(t % ATLAS_COLS) * 0.0625f;
-                v0 = (float)(t / ATLAS_COLS) * 0.0625f;
-                u1 = u0 + 0.0625f; v1 = v0 + 0.0625f;
-            }
-            uint8_t cr = (uint8_t)((float)br * fshade[side]);
-            uint8_t cg = (uint8_t)((float)bg * fshade[side]);
-            uint8_t cb = (uint8_t)((float)bb * fshade[side]);
-            RenderVert3D q[4];
-            for (int i = 0; i < 4; i++) {
-                float lx = xs[f[side][i][0]];
-                float ly = ys[f[side][i][1]];
-                float lz = zs[f[side][i][2]];
-                /* Rotate X then Y */
-                float y1 = ly * cx - lz * sinx;
-                float z1 = ly * sinx + lz * cx;
-                float x2 = lx * cy + z1 * siny;
-                float z2 = -lx * siny + z1 * cy;
-                float u = (i == 0 || i == 3) ? u0 : u1;
-                float v = (i >= 2) ? v0 : v1;
-                q[i] = (RenderVert3D){ox + x2, oy + y1, oz + z2, u, v, cr, cg, cb, 255};
-            }
-            verts[idx++] = q[0]; verts[idx++] = q[1]; verts[idx++] = q[2];
-            verts[idx++] = q[0]; verts[idx++] = q[2]; verts[idx++] = q[3];
-        }
-        glEnable(GL_CULL_FACE);
-        renderer_draw_3d_tris(r, verts, 36);
-    } else {
-        /* Compact 2D tool/item sprite in bottom-right */
-        float x0 = 0.34f + bob_x - swing * 0.25f;
-        float y0 = -0.38f + bob_y - swing * 0.18f;
-        float z0 = -0.72f - swing * 0.12f;
-        float w = 0.22f, h = 0.22f;
-        float u0 = (float)(tile_side % ATLAS_COLS) * 0.0625f;
-        float v0 = (float)(tile_side / ATLAS_COLS) * 0.0625f;
-        float u1 = u0 + 0.0625f, v1 = v0 + 0.0625f;
-        RenderVert3D quad[6] = {
-            {x0,     y0,     z0, u0, v1, 255, 255, 255, 255},
-            {x0 + w, y0,     z0, u1, v1, 255, 255, 255, 255},
-            {x0 + w, y0 + h, z0, u1, v0, 255, 255, 255, 255},
-            {x0,     y0,     z0, u0, v1, 255, 255, 255, 255},
-            {x0 + w, y0 + h, z0, u1, v0, 255, 255, 255, 255},
-            {x0,     y0 + h, z0, u0, v0, 255, 255, 255, 255}
-        };
-        glDisable(GL_CULL_FACE);
-        renderer_draw_3d_tris(r, quad, 6);
-        glEnable(GL_CULL_FACE);
-    }
+    renderer_draw_3d_tris(r, vm_buf, vm_cnt);
 }
 
 void renderer_begin_frame(Renderer *r, GameState *gs) {

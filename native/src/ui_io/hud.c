@@ -19,7 +19,6 @@ static void draw_slot_item_icon(Renderer *r, const ItemStack *st, float x, float
     if (def->icon_tile > 0) {
         renderer_draw_atlas_tile(r, x, y, size, size, def->icon_tile, 255, 255, 255, 255);
     } else {
-        /* Distinct fallback color by category/tier */
         uint8_t cr = 200, cg = 200, cb = 200;
         if (def->tool_type != TOOL_NONE) {
             switch (def->tool_tier) {
@@ -44,55 +43,53 @@ static void draw_slot_item_icon(Renderer *r, const ItemStack *st, float x, float
 
 static void draw_heart(Renderer *r, float x, float y, int state) {
     /* state: 0=empty, 1=half, 2=full */
-    renderer_draw_rect(r, x + 1, y, 3, 2, 20, 20, 24, 220);
-    renderer_draw_rect(r, x + 5, y, 3, 2, 20, 20, 24, 220);
-    renderer_draw_rect(r, x, y + 2, 9, 3, 20, 20, 24, 220);
-    renderer_draw_rect(r, x + 1, y + 5, 7, 2, 20, 20, 24, 220);
-    renderer_draw_rect(r, x + 3, y + 7, 3, 2, 20, 20, 24, 220);
+    renderer_draw_rect(r, x + 1, y, 3, 2, 16, 16, 20, 230);
+    renderer_draw_rect(r, x + 5, y, 3, 2, 16, 16, 20, 230);
+    renderer_draw_rect(r, x, y + 2, 9, 3, 16, 16, 20, 230);
+    renderer_draw_rect(r, x + 1, y + 5, 7, 2, 16, 16, 20, 230);
+    renderer_draw_rect(r, x + 3, y + 7, 3, 2, 16, 16, 20, 230);
 
     if (state == 0) {
-        renderer_draw_rect(r, x + 1, y + 2, 7, 3, 55, 25, 28, 180);
+        renderer_draw_rect(r, x + 1, y + 2, 7, 3, 52, 24, 28, 185);
         return;
     }
-    /* Left half */
-    renderer_draw_rect(r, x + 1, y + 1, 3, 2, 225, 36, 44, 255);
-    renderer_draw_rect(r, x + 1, y + 2, 4, 3, 225, 36, 44, 255);
-    renderer_draw_rect(r, x + 2, y + 5, 3, 2, 205, 28, 36, 255);
+    renderer_draw_rect(r, x + 1, y + 1, 3, 2, 228, 34, 42, 255);
+    renderer_draw_rect(r, x + 1, y + 2, 4, 3, 228, 34, 42, 255);
+    renderer_draw_rect(r, x + 2, y + 5, 3, 2, 205, 26, 34, 255);
     renderer_draw_rect(r, x + 4, y + 7, 1, 1, 180, 20, 28, 255);
-    /* Highlight */
-    renderer_draw_rect(r, x + 2, y + 2, 1, 1, 255, 175, 175, 255);
+    renderer_draw_rect(r, x + 2, y + 2, 1, 1, 255, 185, 185, 255);
 
     if (state == 2) {
-        renderer_draw_rect(r, x + 5, y + 1, 3, 2, 225, 36, 44, 255);
-        renderer_draw_rect(r, x + 5, y + 2, 3, 3, 225, 36, 44, 255);
-        renderer_draw_rect(r, x + 5, y + 5, 2, 2, 205, 28, 36, 255);
+        renderer_draw_rect(r, x + 5, y + 1, 3, 2, 228, 34, 42, 255);
+        renderer_draw_rect(r, x + 5, y + 2, 3, 3, 228, 34, 42, 255);
+        renderer_draw_rect(r, x + 5, y + 5, 2, 2, 205, 26, 34, 255);
     }
 }
 
 static void draw_hunger_shank(Renderer *r, float x, float y, int state) {
     /* state: 0=empty, 1=half, 2=full */
-    renderer_draw_rect(r, x, y + 1, 9, 7, 24, 18, 14, 220);
+    renderer_draw_rect(r, x, y + 1, 9, 7, 22, 16, 12, 230);
     if (state == 0) {
-        renderer_draw_rect(r, x + 1, y + 2, 7, 5, 65, 48, 36, 180);
+        renderer_draw_rect(r, x + 1, y + 2, 7, 5, 62, 46, 34, 185);
         return;
     }
-    renderer_draw_rect(r, x + 1, y + 2, 4, 5, 196, 124, 62, 255);
-    renderer_draw_rect(r, x + 2, y + 2, 2, 2, 230, 165, 95, 255);
+    renderer_draw_rect(r, x + 1, y + 2, 4, 5, 198, 124, 60, 255);
+    renderer_draw_rect(r, x + 2, y + 2, 2, 2, 235, 170, 98, 255);
     if (state == 2) {
-        renderer_draw_rect(r, x + 5, y + 2, 3, 4, 178, 108, 52, 255);
-        renderer_draw_rect(r, x + 6, y + 6, 2, 2, 230, 220, 200, 255);
+        renderer_draw_rect(r, x + 5, y + 2, 3, 4, 178, 108, 50, 255);
+        renderer_draw_rect(r, x + 6, y + 6, 2, 2, 232, 222, 202, 255);
     }
 }
 
 static void draw_armor_icon(Renderer *r, float x, float y, int state) {
-    renderer_draw_rect(r, x + 1, y, 7, 8, 20, 22, 26, 220);
+    renderer_draw_rect(r, x + 1, y, 7, 8, 18, 20, 24, 230);
     if (state == 0) {
-        renderer_draw_rect(r, x + 2, y + 1, 5, 6, 60, 64, 72, 180);
+        renderer_draw_rect(r, x + 2, y + 1, 5, 6, 58, 62, 70, 185);
         return;
     }
-    renderer_draw_rect(r, x + 2, y + 1, 3, 6, 195, 205, 220, 255);
+    renderer_draw_rect(r, x + 2, y + 1, 3, 6, 200, 210, 225, 255);
     if (state == 2) {
-        renderer_draw_rect(r, x + 5, y + 1, 2, 6, 165, 175, 192, 255);
+        renderer_draw_rect(r, x + 5, y + 1, 2, 6, 165, 176, 195, 255);
     }
 }
 
@@ -101,9 +98,9 @@ static void draw_bubble(Renderer *r, float x, float y, bool full) {
         renderer_draw_rect(r, x + 2, y + 2, 4, 4, 90, 170, 255, 90);
         return;
     }
-    renderer_draw_rect(r, x + 1, y + 1, 7, 7, 40, 140, 240, 230);
-    renderer_draw_rect(r, x + 2, y + 2, 5, 5, 110, 200, 255, 240);
-    renderer_draw_rect(r, x + 2, y + 2, 2, 2, 240, 250, 255, 255);
+    renderer_draw_rect(r, x + 1, y + 1, 7, 7, 36, 138, 242, 235);
+    renderer_draw_rect(r, x + 2, y + 2, 5, 5, 112, 204, 255, 245);
+    renderer_draw_rect(r, x + 2, y + 2, 2, 2, 242, 250, 255, 255);
 }
 
 static const char *time_phase_name(float tod) {
@@ -138,19 +135,20 @@ void hud_render(GameState *gs) {
         renderer_draw_rect(r, CZ_SCREEN_W - 28, 28, 28, CZ_SCREEN_H - 56, 220, 20, 20, a);
     }
 
-    /* Center crosshair */
+    /* Classic crisp outlined Minecraft crosshair */
     float cx = CZ_SCREEN_W * 0.5f;
     float cy = CZ_SCREEN_H * 0.5f;
-    renderer_draw_rect(r, cx - 7, cy - 1, 14, 2, 20, 20, 20, 140);
-    renderer_draw_rect(r, cx - 1, cy - 7, 2, 14, 20, 20, 20, 140);
-    renderer_draw_rect(r, cx - 6, cy - 1, 12, 2, 255, 255, 255, 220);
-    renderer_draw_rect(r, cx - 1, cy - 6, 2, 12, 255, 255, 255, 220);
+    renderer_draw_rect(r, cx - 8, cy - 2, 16, 4, 12, 14, 18, 175);
+    renderer_draw_rect(r, cx - 2, cy - 8, 4, 16, 12, 14, 18, 175);
+    renderer_draw_rect(r, cx - 7, cy - 1, 14, 2, 248, 250, 255, 235);
+    renderer_draw_rect(r, cx - 1, cy - 7, 2, 14, 248, 250, 255, 235);
 
     /* Block breaking progress bar under crosshair */
     if (p->breaking && p->break_time_needed > 0.0f) {
         float frac = cz_clampf(p->break_progress / p->break_time_needed, 0.0f, 1.0f);
-        renderer_draw_rect(r, cx - 22, cy + 12, 44, 5, 16, 16, 20, 200);
-        renderer_draw_rect(r, cx - 21, cy + 13, 42.0f * frac, 3, 240, 210, 80, 240);
+        renderer_draw_rect(r, cx - 23, cy + 13, 46, 6, 14, 14, 18, 215);
+        renderer_draw_rect(r, cx - 22, cy + 14, 44, 4, 34, 36, 42, 220);
+        renderer_draw_rect(r, cx - 22, cy + 14, 44.0f * frac, 4, 245, 215, 75, 245);
     }
 
     /* Hotbar geometry */
@@ -158,7 +156,7 @@ void hud_render(GameState *gs) {
     const float slot_gap = 2.0f;
     const float hb_w = HOTBAR_SLOTS * slot_sz + (HOTBAR_SLOTS - 1) * slot_gap;
     const float hb_x = (CZ_SCREEN_W - hb_w) * 0.5f;
-    const float hb_y = CZ_SCREEN_H - 42.0f;
+    const float hb_y = CZ_SCREEN_H - 43.0f;
 
     /* Item name popup tracking */
     ItemStack *held = &p->inv.slots[p->inv.selected_hotbar];
@@ -181,21 +179,23 @@ void hud_render(GameState *gs) {
     /* Survival bars above hotbar */
     if (gs->mode == GAMEMODE_SURVIVAL) {
         /* XP bar */
-        float xp_y = hb_y - 9.0f;
-        renderer_draw_rect(r, hb_x, xp_y, hb_w, 5.0f, 16, 16, 20, 210);
+        float xp_y = hb_y - 10.0f;
+        renderer_draw_rect(r, hb_x - 1, xp_y - 1, hb_w + 2, 7.0f, 12, 14, 18, 220);
+        renderer_draw_rect(r, hb_x, xp_y, hb_w, 5.0f, 24, 34, 24, 215);
         float xp_fill = cz_clampf(p->xp_progress, 0.0f, 1.0f);
         if (xp_fill > 0.0f) {
-            renderer_draw_rect(r, hb_x + 1, xp_y + 1, (hb_w - 2.0f) * xp_fill, 3.0f, 128, 255, 64, 245);
+            renderer_draw_rect(r, hb_x, xp_y, hb_w * xp_fill, 5.0f, 118, 245, 58, 250);
+            renderer_draw_rect(r, hb_x, xp_y, hb_w * xp_fill, 2.0f, 165, 255, 110, 250);
         }
         if (p->xp_level > 0) {
             char lvl[16];
             snprintf(lvl, sizeof(lvl), "%d", p->xp_level);
             float lw = font_measure_width(lvl, 1.0f);
-            font_draw_text_shadow(r, (CZ_SCREEN_W - lw) * 0.5f, xp_y - 9.0f, lvl, 1.0f, 140, 255, 80, 255);
+            font_draw_text_shadow(r, (CZ_SCREEN_W - lw) * 0.5f, xp_y - 9.0f, lvl, 1.0f, 145, 255, 85, 255);
         }
 
         /* 10 Hearts (left side) */
-        float bar_y = hb_y - 22.0f;
+        float bar_y = hb_y - 23.0f;
         int hp = (int)ceilf(p->health);
         for (int i = 0; i < 10; i++) {
             int rem = hp - i * 2;
@@ -239,21 +239,36 @@ void hud_render(GameState *gs) {
         float fade = cz_clampf(g_item_popup_timer / 0.5f, 0.0f, 1.0f);
         uint8_t a = (uint8_t)(fade * 255.0f);
         float pw = font_measure_width(g_item_popup_name, 1.0f);
-        float py = (gs->mode == GAMEMODE_SURVIVAL) ? (hb_y - 44.0f) : (hb_y - 22.0f);
-        font_draw_text_shadow(r, (CZ_SCREEN_W - pw) * 0.5f, py, g_item_popup_name, 1.0f, 255, 255, 255, a);
+        float py = (gs->mode == GAMEMODE_SURVIVAL) ? (hb_y - 45.0f) : (hb_y - 24.0f);
+        font_draw_text_shadow(r, (CZ_SCREEN_W - pw) * 0.5f, py, g_item_popup_name, 1.0f, 255, 250, 230, a);
     }
 
-    /* Hotbar background & slots */
-    renderer_draw_rect(r, hb_x - 3, hb_y - 3, hb_w + 6, slot_sz + 6, 12, 12, 16, 190);
+    /* 3D Beveled Minecraft-style Hotbar frame */
+    renderer_draw_rect(r, hb_x - 4, hb_y - 4, hb_w + 8, slot_sz + 8, 10, 12, 16, 220);
+    renderer_draw_rect(r, hb_x - 3, hb_y - 3, hb_w + 6, 1, 95, 102, 118, 210); /* top bevel */
+    renderer_draw_rect(r, hb_x - 3, hb_y - 3, 1, slot_sz + 6, 95, 102, 118, 210); /* left bevel */
+    renderer_draw_rect(r, hb_x - 3, hb_y + slot_sz + 2, hb_w + 6, 1, 24, 26, 34, 225); /* bottom bevel */
+    renderer_draw_rect(r, hb_x + hb_w + 2, hb_y - 3, 1, slot_sz + 6, 24, 26, 34, 225); /* right bevel */
+    renderer_draw_rect(r, hb_x - 2, hb_y - 2, hb_w + 4, slot_sz + 4, 42, 46, 56, 215);
+
     for (int i = 0; i < HOTBAR_SLOTS; i++) {
         float sx = hb_x + (float)i * (slot_sz + slot_gap);
         bool sel = (i == p->inv.selected_hotbar);
 
+        /* Inset 3D slot well */
+        renderer_draw_rect(r, sx, hb_y, slot_sz, slot_sz, 24, 27, 34, 230);
+        renderer_draw_rect(r, sx, hb_y, slot_sz, 1, 14, 16, 22, 240); /* inner top shadow */
+        renderer_draw_rect(r, sx, hb_y, 1, slot_sz, 14, 16, 22, 240); /* inner left shadow */
+        renderer_draw_rect(r, sx, hb_y + slot_sz - 1, slot_sz, 1, 68, 74, 88, 210); /* inner bottom rim */
+        renderer_draw_rect(r, sx + slot_sz - 1, hb_y, 1, slot_sz, 68, 74, 88, 210); /* inner right rim */
+
         if (sel) {
-            renderer_draw_rect(r, sx - 2, hb_y - 2, slot_sz + 4, slot_sz + 4, 245, 245, 245, 255);
-            renderer_draw_rect(r, sx, hb_y, slot_sz, slot_sz, 48, 52, 60, 235);
-        } else {
-            renderer_draw_rect(r, sx, hb_y, slot_sz, slot_sz, 28, 30, 36, 215);
+            /* Bright double-bordered selected slot frame */
+            renderer_draw_rect(r, sx - 2, hb_y - 2, slot_sz + 4, 2, 248, 245, 225, 255);
+            renderer_draw_rect(r, sx - 2, hb_y + slot_sz, slot_sz + 4, 2, 248, 245, 225, 255);
+            renderer_draw_rect(r, sx - 2, hb_y, 2, slot_sz, 248, 245, 225, 255);
+            renderer_draw_rect(r, sx + slot_sz, hb_y, 2, slot_sz, 248, 245, 225, 255);
+            renderer_draw_rect(r, sx + 1, hb_y + 1, slot_sz - 2, slot_sz - 2, 48, 54, 66, 225);
         }
 
         const ItemStack *st = &p->inv.slots[i];
@@ -272,20 +287,20 @@ void hud_render(GameState *gs) {
                 float frac = cz_clampf((float)st->durability / (float)def->max_durability, 0.0f, 1.0f);
                 uint8_t dr = (uint8_t)((1.0f - frac) * 240.0f);
                 uint8_t dg = (uint8_t)(frac * 235.0f);
-                renderer_draw_rect(r, sx + 4, hb_y + slot_sz - 5, slot_sz - 8, 3, 12, 12, 14, 230);
-                renderer_draw_rect(r, sx + 4, hb_y + slot_sz - 5, (slot_sz - 8) * frac, 2, dr, dg, 40, 255);
+                renderer_draw_rect(r, sx + 4, hb_y + slot_sz - 5, slot_sz - 8, 3, 10, 12, 16, 240);
+                renderer_draw_rect(r, sx + 4, hb_y + slot_sz - 5, (slot_sz - 8) * frac, 2, dr, dg, 45, 255);
             }
         }
     }
 
-    /* Top-left live telemetry (toggleable with SELECT / F3) */
+    /* Compact semi-transparent top-left telemetry (toggleable with SELECT / F3) */
     if (gs->settings.show_fps) {
         BiomeId biome = world_get_biome(gs->world, cz_floori(p->x), cz_floori(p->z));
         int active_mobs = 0;
         for (int i = 0; i < MAX_MOBS; i++) {
             if (gs->mobs[i].active) active_mobs++;
         }
-        int total_mins = (int)(gs->world->time_of_day * 24.0f * 60.0f) + 360; /* 0.0 = 06:00 */
+        int total_mins = (int)(gs->world->time_of_day * 24.0f * 60.0f) + 360;
         int hh = (total_mins / 60) % 24;
         int mm = total_mins % 60;
 
@@ -293,20 +308,26 @@ void hud_render(GameState *gs) {
         snprintf(line1, sizeof(line1), "FPS: %.0f | %s | Mobs: %d",
                  gs->fps, gs->mode == GAMEMODE_SURVIVAL ? "Survival" : "Creative", active_mobs);
         snprintf(line2, sizeof(line2), "XYZ: %.1f / %.1f / %.1f", p->x, p->y, p->z);
-        snprintf(line3, sizeof(line3), "Biome: %s | %s (%02d:%02d)",
+        snprintf(line3, sizeof(line3), "%s | %s (%02d:%02d)",
                  biome_get_name(biome), time_phase_name(gs->world->time_of_day), hh, mm);
 
-        renderer_draw_rect(r, 6, 6, 276, 38, 12, 14, 18, 155);
-        font_draw_text_shadow(r, 10, 10, line1, 1.0f, 240, 240, 245, 255);
-        font_draw_text_shadow(r, 10, 21, line2, 1.0f, 210, 225, 240, 255);
-        font_draw_text_shadow(r, 10, 32, line3, 1.0f, 200, 235, 190, 255);
+        renderer_draw_rect(r, 6, 6, 252, 37, 10, 12, 18, 138);
+        renderer_draw_rect(r, 6, 6, 252, 1, 90, 105, 130, 140);
+        renderer_draw_rect(r, 6, 42, 252, 1, 20, 24, 34, 150);
+        font_draw_text_shadow(r, 11, 10, line1, 1.0f, 242, 244, 248, 255);
+        font_draw_text_shadow(r, 11, 21, line2, 1.0f, 208, 224, 242, 255);
+        font_draw_text_shadow(r, 11, 32, line3, 1.0f, 196, 236, 188, 255);
     }
 
-    /* Toast notification */
+    /* Toast notification pill — positioned at top-center y=56 so it NEVER overlaps top-left telemetry */
     if (gs->ui.toast_timer > 0.0f && gs->ui.toast_text[0]) {
         float tw = font_measure_width(gs->ui.toast_text, 1.0f);
-        float tx = (CZ_SCREEN_W - tw) * 0.5f;
-        renderer_draw_rect(r, tx - 10, 14, tw + 20, 18, 16, 18, 24, 210);
-        font_draw_text_shadow(r, tx, 19, gs->ui.toast_text, 1.0f, 255, 235, 130, 255);
+        float px = (CZ_SCREEN_W - tw) * 0.5f;
+        float py = 56.0f;
+        renderer_draw_rect(r, px - 13, py - 5, tw + 26, 20, 10, 12, 18, 215);
+        renderer_draw_rect(r, px - 12, py - 4, tw + 24, 1, 110, 120, 140, 180);
+        renderer_draw_rect(r, px - 12, py + 13, tw + 24, 1, 24, 28, 36, 200);
+        renderer_draw_rect(r, px - 12, py - 4, 3, 18, 245, 205, 75, 240);
+        font_draw_text_shadow(r, px, py + 1, gs->ui.toast_text, 1.0f, 255, 238, 150, 255);
     }
 }

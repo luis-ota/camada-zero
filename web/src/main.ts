@@ -189,13 +189,16 @@ async function bootGame(autodemo: boolean) {
       btnDemo.disabled = false;
     });
 
+    let cachedImg: ImageData | null = null;
     const renderLoop = () => {
       if (!running) return;
       const frame = vm.frame();
       if (frame) {
-        const rgba = new Uint8ClampedArray(frame.data);
-        const img = new ImageData(rgba, frame.width, frame.height);
-        ctx.putImageData(img, 0, 0);
+        if (!cachedImg || cachedImg.width !== frame.width || cachedImg.height !== frame.height) {
+          cachedImg = ctx.createImageData(frame.width, frame.height);
+        }
+        cachedImg.data.set(frame.data);
+        ctx.putImageData(cachedImg, 0, 0);
       }
       requestAnimationFrame(renderLoop);
     };

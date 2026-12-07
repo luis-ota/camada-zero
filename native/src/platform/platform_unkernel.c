@@ -246,15 +246,15 @@ void input_poll(InputState *in, bool *out_quit) {
                     log_ev_str(in, buf);
                 }
             } else if (ev.type == EV_REL) {
-                if (ev.code == REL_X) g_mouse_rx += (float)ev.value * 0.12f;
-                else if (ev.code == REL_Y) g_mouse_ry += (float)ev.value * 0.12f;
+                if (ev.code == REL_X) g_mouse_rx += (float)ev.value * 0.22f;
+                else if (ev.code == REL_Y) g_mouse_ry += (float)ev.value * 0.22f;
                 else if (ev.code == REL_WHEEL) g_wheel_dir += (ev.value > 0 ? -1 : 1);
             } else if (ev.type == EV_ABS) {
                 if (ev.code == ABS_X) {
-                    if (g_abs_last_x >= 0) g_mouse_rx += (float)(ev.value - g_abs_last_x) * 0.02f;
+                    if (g_abs_last_x >= 0) g_mouse_rx += (float)(ev.value - g_abs_last_x) * 0.04f;
                     g_abs_last_x = ev.value;
                 } else if (ev.code == ABS_Y) {
-                    if (g_abs_last_y >= 0) g_mouse_ry += (float)(ev.value - g_abs_last_y) * 0.02f;
+                    if (g_abs_last_y >= 0) g_mouse_ry += (float)(ev.value - g_abs_last_y) * 0.04f;
                     g_abs_last_y = ev.value;
                 }
             }
@@ -297,8 +297,8 @@ void input_poll(InputState *in, bool *out_quit) {
 
     in->lx = cz_clampf(lx, -1.0f, 1.0f);
     in->ly = cz_clampf(ly, -1.0f, 1.0f);
-    in->rx = cz_clampf(rx, -4.0f, 4.0f);
-    in->ry = cz_clampf(ry, -4.0f, 4.0f);
+    in->rx = cz_clampf(rx, -8.0f, 8.0f);
+    in->ry = cz_clampf(ry, -8.0f, 8.0f);
 }
 
 /* =========================================================================

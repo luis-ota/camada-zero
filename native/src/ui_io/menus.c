@@ -14,18 +14,84 @@ static int g_catalog_cursor = 0;
 static int g_catalog_scroll = 0;
 static bool g_last_have_save = false;
 
+/* 3D Beveled Minecraft-style dark stone panel */
 static void draw_panel(Renderer *r, float x, float y, float w, float h, uint8_t a) {
-    renderer_draw_rect(r, x - 2, y - 2, w + 4, h + 4, 80, 86, 102, a);
-    renderer_draw_rect(r, x, y, w, h, 20, 22, 28, a);
+    renderer_draw_rect(r, x - 3, y - 3, w + 6, h + 6, 10, 12, 16, a);
+    /* Top & left light bevel */
+    renderer_draw_rect(r, x - 2, y - 2, w + 4, 2, 108, 114, 130, a);
+    renderer_draw_rect(r, x - 2, y - 2, 2, h + 4, 108, 114, 130, a);
+    /* Bottom & right dark bevel */
+    renderer_draw_rect(r, x - 2, y + h, w + 4, 2, 24, 26, 34, a);
+    renderer_draw_rect(r, x + w, y - 2, 2, h + 4, 24, 26, 34, a);
+    /* Main interior */
+    renderer_draw_rect(r, x, y, w, h, 34, 38, 46, a);
 }
 
-static void draw_slot_box(Renderer *r, float x, float y, float sz, bool selected, bool grabbed) {
-    if (grabbed) {
-        renderer_draw_rect(r, x - 2, y - 2, sz + 4, sz + 4, 255, 210, 60, 255);
-    } else if (selected) {
-        renderer_draw_rect(r, x - 2, y - 2, sz + 4, sz + 4, 240, 245, 255, 255);
+/* 3D Inset beveled dark sub-panel (for ingredients box, log box, etc.) */
+static void draw_inset_panel(Renderer *r, float x, float y, float w, float h, uint8_t a) {
+    renderer_draw_rect(r, x, y, w, h, 20, 23, 30, a);
+    renderer_draw_rect(r, x, y, w, 1, 10, 12, 16, a);
+    renderer_draw_rect(r, x, y, 1, h, 10, 12, 16, a);
+    renderer_draw_rect(r, x, y + h - 1, w, 1, 78, 84, 98, a);
+    renderer_draw_rect(r, x + w - 1, y, 1, h, 78, 84, 98, a);
+}
+
+/* Crisp Minecraft-style beveled stone button */
+static void draw_button(Renderer *r, float x, float y, float w, float h, const char *label,
+                        float text_scale, bool selected, bool centered) {
+    /* Outer dark border */
+    renderer_draw_rect(r, x - 1, y - 1, w + 2, h + 2, 10, 12, 16, 245);
+    if (selected) {
+        /* Warm gold-emerald illuminated button */
+        renderer_draw_rect(r, x - 2, y - 2, w + 4, h + 4, 248, 214, 96, 255);
+        renderer_draw_rect(r, x, y, w, h, 54, 118, 72, 250);
+        renderer_draw_rect(r, x, y, w, 2, 118, 202, 136, 255);          /* top bevel */
+        renderer_draw_rect(r, x, y, 2, h, 118, 202, 136, 255);          /* left bevel */
+        renderer_draw_rect(r, x, y + h - 2, w, 2, 28, 66, 40, 255);     /* bottom bevel */
+        renderer_draw_rect(r, x + w - 2, y, 2, h, 28, 66, 40, 255);     /* right bevel */
+    } else {
+        /* Dark chiseled stone button */
+        renderer_draw_rect(r, x, y, w, h, 56, 62, 74, 238);
+        renderer_draw_rect(r, x, y, w, 2, 102, 110, 126, 238);          /* top bevel */
+        renderer_draw_rect(r, x, y, 2, h, 102, 110, 126, 238);          /* left bevel */
+        renderer_draw_rect(r, x, y + h - 2, w, 2, 28, 32, 40, 245);     /* bottom bevel */
+        renderer_draw_rect(r, x + w - 2, y, 2, h, 28, 32, 40, 245);     /* right bevel */
     }
-    renderer_draw_rect(r, x, y, sz, sz, 44, 48, 58, 240);
+
+    float tw = font_measure_width(label, text_scale);
+    float tx = centered ? (x + (w - tw) * 0.5f) : (x + 14.0f);
+    float ty = y + (h - 8.0f * text_scale) * 0.5f;
+    if (selected) {
+        font_draw_text_shadow(r, x + 7, ty, ">", text_scale, 255, 232, 115, 255);
+        if (!centered) tx = x + 22.0f;
+    }
+    font_draw_text_shadow(r, tx, ty, label, text_scale,
+                          selected ? 255 : 220, selected ? 252 : 225, selected ? 200 : 235, 255);
+}
+
+/* 3D Inset beveled inventory slot */
+static void draw_slot_box(Renderer *r, float x, float y, float sz, bool selected, bool grabbed) {
+    /* Base slot well */
+    renderer_draw_rect(r, x, y, sz, sz, 24, 27, 34, 245);
+    /* Top & left inner shadow */
+    renderer_draw_rect(r, x, y, sz, 1, 10, 12, 16, 255);
+    renderer_draw_rect(r, x, y, 1, sz, 10, 12, 16, 255);
+    /* Bottom & right inner light bevel */
+    renderer_draw_rect(r, x, y + sz - 1, sz, 1, 86, 92, 108, 240);
+    renderer_draw_rect(r, x + sz - 1, y, 1, sz, 86, 92, 108, 240);
+
+    if (grabbed) {
+        renderer_draw_rect(r, x - 2, y - 2, sz + 4, 2, 255, 212, 68, 255);
+        renderer_draw_rect(r, x - 2, y + sz, sz + 4, 2, 255, 212, 68, 255);
+        renderer_draw_rect(r, x - 2, y, 2, sz, 255, 212, 68, 255);
+        renderer_draw_rect(r, x + sz, y, 2, sz, 255, 212, 68, 255);
+    } else if (selected) {
+        renderer_draw_rect(r, x - 2, y - 2, sz + 4, 2, 244, 248, 255, 255);
+        renderer_draw_rect(r, x - 2, y + sz, sz + 4, 2, 244, 248, 255, 255);
+        renderer_draw_rect(r, x - 2, y, 2, sz, 244, 248, 255, 255);
+        renderer_draw_rect(r, x + sz, y, 2, sz, 244, 248, 255, 255);
+        renderer_draw_rect(r, x + 1, y + 1, sz - 2, sz - 2, 46, 52, 66, 235);
+    }
 }
 
 static void draw_item_icon(Renderer *r, const ItemStack *st, float x, float y, float sz) {
@@ -55,6 +121,108 @@ static void draw_item_icon(Renderer *r, const ItemStack *st, float x, float y, f
         snprintf(buf, sizeof(buf), "%d", st->count);
         float w = font_measure_width(buf, 1.0f);
         font_draw_text_shadow(r, x + sz - w, y + sz - 8, buf, 1.0f, 255, 255, 255, 255);
+    }
+}
+
+static void draw_item_icon_by_id(Renderer *r, ItemId id, float x, float y, float sz) {
+    ItemStack st = { id, 1, 0 };
+    draw_item_icon(r, &st, x, y, sz);
+}
+
+/* Atmospheric twilight/sunset voxel landscape backdrop for Title & New World */
+static void draw_title_backdrop(Renderer *r, float time_sec) {
+    /* 12-band twilight-to-sunset sky gradient (y = 0..276) */
+    static const uint8_t sky_rgb[12][3] = {
+        { 14,  18,  42},
+        { 18,  24,  54},
+        { 24,  32,  68},
+        { 34,  42,  82},
+        { 50,  52,  94},
+        { 74,  62, 102},
+        {108,  72, 104},
+        {146,  84,  98},
+        {186, 102,  86},
+        {218, 128,  76},
+        {238, 162,  82},
+        {246, 194, 106}
+    };
+    const float band_h = 23.0f;
+    for (int i = 0; i < 12; i++) {
+        renderer_draw_rect(r, 0, (float)i * band_h, CZ_SCREEN_W, band_h + 1.0f,
+                           sky_rgb[i][0], sky_rgb[i][1], sky_rgb[i][2], 255);
+    }
+
+    /* Subtle twinkling pixel stars in upper twilight sky */
+    static const int16_t stars[18][2] = {
+        { 36, 22}, { 94, 48}, {152, 18}, {214, 62}, {288, 28}, {356, 16},
+        {420, 44}, {496, 24}, {558, 52}, {606, 20}, { 64, 96}, {126, 82},
+        {248, 92}, {392, 86}, {468, 76}, {534, 98}, {590, 80}, { 22, 64}
+    };
+    for (int i = 0; i < 18; i++) {
+        float pulse = 0.55f + 0.45f * sinf(time_sec * 2.2f + (float)i * 1.7f);
+        uint8_t sa = (uint8_t)(pulse * 220.0f);
+        renderer_draw_rect(r, (float)stars[i][0], (float)stars[i][1], 2, 2, 245, 248, 255, sa);
+    }
+
+    /* Blocky sunset sun with warm glow halo near horizon */
+    renderer_draw_rect(r, 476, 198, 76, 76, 255, 190, 95, 55);
+    renderer_draw_rect(r, 488, 210, 52, 52, 255, 214, 118, 110);
+    renderer_draw_rect(r, 498, 220, 32, 32, 255, 244, 185, 255);
+
+    /* Distant misty mountain voxel ridge */
+    static const int16_t ridge[16] = {
+        242, 232, 220, 228, 244, 236, 222, 212, 224, 238, 248, 234, 226, 238, 246, 236
+    };
+    for (int i = 0; i < 16; i++) {
+        float rx = (float)i * 40.0f;
+        float ry = (float)ridge[i];
+        renderer_draw_rect(r, rx, ry, 42, 290.0f - ry, 54, 48, 76, 255);
+    }
+
+    /* Mid-ground rolling voxel hills */
+    static const int16_t hills[20] = {
+        266, 258, 252, 260, 270, 274, 264, 256, 262, 272,
+        276, 268, 258, 250, 258, 268, 274, 264, 256, 266
+    };
+    for (int i = 0; i < 20; i++) {
+        float hx = (float)i * 32.0f;
+        float hy = (float)hills[i];
+        renderer_draw_rect(r, hx, hy, 34, 310.0f - hy, 34, 46, 48, 255);
+    }
+
+    /* Blocky voxel tree silhouettes on left & right horizon */
+    static const int16_t trees[6][2] = {
+        { 38, 248}, { 84, 240}, {122, 254}, {524, 252}, {566, 238}, {602, 248}
+    };
+    for (int i = 0; i < 6; i++) {
+        float tx = (float)trees[i][0];
+        float ty = (float)trees[i][1];
+        /* Trunk */
+        renderer_draw_rect(r, tx + 8, ty + 14, 8, 28, 28, 24, 26, 255);
+        /* Foliage canopy */
+        renderer_draw_rect(r, tx, ty, 24, 18, 22, 42, 34, 255);
+        renderer_draw_rect(r, tx + 4, ty - 8, 16, 10, 26, 50, 38, 255);
+    }
+
+    /* Foreground voxel grass + dirt terrain strip */
+    renderer_draw_rect(r, 0, 276, CZ_SCREEN_W, 10, 62, 128, 56, 255);
+    renderer_draw_rect(r, 0, 286, CZ_SCREEN_W, 8, 46, 96, 44, 255);
+    /* Jagged grass overhang pixels */
+    for (int x = 0; x < CZ_SCREEN_W; x += 16) {
+        int drop = ((x * 7) % 3) * 4 + 4;
+        renderer_draw_rect(r, (float)x, 294, 12, (float)drop, 46, 96, 44, 255);
+        renderer_draw_rect(r, (float)x, 294 + (float)drop, 12, 2, 28, 22, 18, 200);
+    }
+    /* Deep earthy dirt & stone subsurface */
+    renderer_draw_rect(r, 0, 294, CZ_SCREEN_W, 92, 58, 42, 32, 255);
+    renderer_draw_rect(r, 0, 386, CZ_SCREEN_W, 94, 34, 36, 42, 255);
+    /* Subtle pixel pebbles in dirt/stone */
+    for (int i = 0; i < 32; i++) {
+        float px = (float)((i * 53 + 17) % (CZ_SCREEN_W - 12));
+        float py = 304.0f + (float)((i * 37) % 74);
+        renderer_draw_rect(r, px, py, 8, 6, 44, 32, 24, 220);
+        float sy = 396.0f + (float)((i * 29) % 76);
+        renderer_draw_rect(r, px, sy, 10, 6, 26, 28, 34, 220);
     }
 }
 
@@ -213,7 +381,7 @@ void ui_update(GameState *gs, float dt) {
             if (confirm) {
                 audio_play(SFX_UI_CONFIRM, 0.7f);
                 int idx = ui->cursor;
-                if (!g_last_have_save) idx++; /* shift past Continue */
+                if (!g_last_have_save) idx++;
                 if (idx == 0) {
                     if (!game_load_existing_world(gs)) {
                         ui_show_toast(ui, "Failed to load save", 2.0f);
@@ -392,7 +560,7 @@ void ui_update(GameState *gs, float dt) {
                     if (up)   { g_recipe_cursor = (g_recipe_cursor + rcount - 1) % rcount; audio_play(SFX_UI_MOVE, 0.4f); }
                     if (down) { g_recipe_cursor = (g_recipe_cursor + 1) % rcount; audio_play(SFX_UI_MOVE, 0.4f); }
                     if (g_recipe_cursor < g_recipe_scroll) g_recipe_scroll = g_recipe_cursor;
-                    if (g_recipe_cursor >= g_recipe_scroll + 10) g_recipe_scroll = g_recipe_cursor - 9;
+                    if (g_recipe_cursor >= g_recipe_scroll + 9) g_recipe_scroll = g_recipe_cursor - 8;
                     if (confirm) {
                         const CraftingRecipe *rec = crafting_get_recipe(g_recipe_cursor);
                         if (rec && crafting_execute(&gs->player.inv, rec, ui->crafting_at_table)) {
@@ -408,7 +576,6 @@ void ui_update(GameState *gs, float dt) {
         }
 
         case SCREEN_FURNACE: {
-            /* Slots: 0=input, 1=fuel, 2=output, 3..38=player inv */
             const int total = 3 + INV_TOTAL_SLOTS;
             if (back || in->pressed[ACT_START]) {
                 ui->inv_grabbed_slot = -1;
@@ -426,8 +593,6 @@ void ui_update(GameState *gs, float dt) {
                     ui->screen = SCREEN_PLAYING;
                     break;
                 }
-                auto ItemStack *(*slot_fn)(BlockEntity *, Player *, int) = NULL;
-                (void)slot_fn;
                 ItemStack *cur_ptr = NULL;
                 if (ui->inv_cursor == 0) cur_ptr = &be->data.furnace.input;
                 else if (ui->inv_cursor == 1) cur_ptr = &be->data.furnace.fuel;
@@ -561,23 +726,33 @@ void menus_render(GameState *gs) {
 
     if (ui->screen == SCREEN_PLAYING) return;
 
-    /* Dim background for overlays */
-    if (ui->screen != SCREEN_TITLE && ui->screen != SCREEN_NEW_WORLD) {
-        renderer_draw_rect(r, 0, 0, CZ_SCREEN_W, CZ_SCREEN_H, 8, 10, 14, 165);
+    if (ui->screen == SCREEN_TITLE || ui->screen == SCREEN_NEW_WORLD) {
+        draw_title_backdrop(r, gs->total_time);
     } else {
-        renderer_draw_rect(r, 0, 0, CZ_SCREEN_W, CZ_SCREEN_H, 24, 34, 52, 255);
-        renderer_draw_rect(r, 0, 260, CZ_SCREEN_W, 220, 32, 54, 36, 255);
+        renderer_draw_rect(r, 0, 0, CZ_SCREEN_W, CZ_SCREEN_H, 8, 10, 16, 172);
     }
 
     switch (ui->screen) {
         case SCREEN_TITLE: {
-            draw_panel(r, 120, 44, 400, 76, 220);
+            /* Bold 3D-extruded voxel title banner */
             const char *title = "CAMADA ZERO";
-            float tw = font_measure_width(title, 3.0f);
-            font_draw_text_shadow(r, (CZ_SCREEN_W - tw) * 0.5f, 62, title, 3.0f, 110, 235, 115, 255);
-            const char *sub = "R36S Edition - Native C11 + GLES2";
+            float tw = font_measure_width(title, 4.0f);
+            float tx = (CZ_SCREEN_W - tw) * 0.5f;
+            float ty = 42.0f;
+            /* Deep drop shadow + 3D stone extrusion */
+            font_draw_text(r, tx + 6, ty + 7, title, 4.0f, 10, 12, 18, 220);
+            font_draw_text(r, tx + 4, ty + 5, title, 4.0f, 28, 56, 38, 255);
+            font_draw_text(r, tx + 2, ty + 3, title, 4.0f, 44, 96, 56, 255);
+            /* Main emerald-bright face */
+            font_draw_text(r, tx, ty, title, 4.0f, 126, 242, 120, 255);
+
+            /* Warm golden subtitle pill */
+            const char *sub = "R36S Edition  -  Native C11 + GLES2";
             float sw = font_measure_width(sub, 1.0f);
-            font_draw_text_shadow(r, (CZ_SCREEN_W - sw) * 0.5f, 98, sub, 1.0f, 200, 210, 225, 255);
+            float sx = (CZ_SCREEN_W - sw) * 0.5f;
+            renderer_draw_rect(r, sx - 12, 86, sw + 24, 18, 14, 16, 24, 195);
+            renderer_draw_rect(r, sx - 12, 86, sw + 24, 1, 245, 200, 96, 180);
+            font_draw_text_shadow(r, sx, 91, sub, 1.0f, 255, 226, 136, 255);
 
             const char *opts[6];
             int count = 0;
@@ -588,24 +763,28 @@ void menus_render(GameState *gs) {
             opts[count++] = "Controller & Button Test";
             opts[count++] = "Quit";
 
-            draw_panel(r, 140, 150, 360, (float)count * 34.0f + 24.0f, 220);
+            float btn_w = 344.0f;
+            float btn_h = 30.0f;
+            float btn_x = (CZ_SCREEN_W - btn_w) * 0.5f;
+            float start_y = (count == 6) ? 136.0f : 152.0f;
             for (int i = 0; i < count; i++) {
-                float y = 166.0f + (float)i * 34.0f;
-                bool sel = (i == ui->cursor);
-                if (sel) renderer_draw_rect(r, 154, y - 5, 332, 24, 65, 115, 78, 240);
-                font_draw_text_shadow(r, 170, y, opts[i], 1.5f,
-                                      sel ? 255 : 205, sel ? 255 : 210, sel ? 180 : 220, 255);
+                float y = start_y + (float)i * 38.0f;
+                draw_button(r, btn_x, y, btn_w, btn_h, opts[i], 1.4f, i == ui->cursor, true);
             }
 
+            /* Bottom controls pill */
             const char *hint = "D-Pad/Stick: Move   A: Confirm   SELECT+START: Exit";
             float hw = font_measure_width(hint, 1.0f);
-            font_draw_text_shadow(r, (CZ_SCREEN_W - hw) * 0.5f, 452, hint, 1.0f, 180, 190, 205, 255);
+            renderer_draw_rect(r, (CZ_SCREEN_W - hw) * 0.5f - 12, 446, hw + 24, 20, 12, 14, 20, 195);
+            font_draw_text_shadow(r, (CZ_SCREEN_W - hw) * 0.5f, 452, hint, 1.0f, 210, 218, 232, 255);
             break;
         }
 
         case SCREEN_NEW_WORLD: {
-            draw_panel(r, 130, 80, 380, 270, 230);
-            font_draw_text_shadow(r, 215, 96, "NEW WORLD SETUP", 2.0f, 255, 235, 130, 255);
+            draw_panel(r, 124, 82, 392, 286, 238);
+            const char *hdr = "NEW WORLD SETUP";
+            float hw = font_measure_width(hdr, 2.0f);
+            font_draw_text_shadow(r, (CZ_SCREEN_W - hw) * 0.5f, 98, hdr, 2.0f, 255, 230, 120, 255);
 
             const char *diff_names[3] = { "Peaceful", "Normal", "Hard" };
             char lines[5][64];
@@ -616,17 +795,17 @@ void menus_render(GameState *gs) {
             snprintf(lines[4], 64, "Back");
 
             for (int i = 0; i < 5; i++) {
-                float y = 148.0f + (float)i * 34.0f;
-                bool sel = (i == ui->cursor);
-                if (sel) renderer_draw_rect(r, 146, y - 5, 348, 24, 65, 105, 135, 235);
-                font_draw_text_shadow(r, 162, y, lines[i], 1.5f, sel ? 255 : 210, sel ? 255 : 215, sel ? 190 : 225, 255);
+                float y = 144.0f + (float)i * 40.0f;
+                draw_button(r, 148, y, 344, 30, lines[i], 1.35f, i == ui->cursor, i >= 3);
             }
             break;
         }
 
         case SCREEN_PAUSE: {
-            draw_panel(r, 130, 54, 380, 360, 230);
-            font_draw_text_shadow(r, 248, 68, "PAUSED", 2.0f, 255, 235, 130, 255);
+            draw_panel(r, 124, 46, 392, 384, 240);
+            const char *hdr = "PAUSED";
+            float hw = font_measure_width(hdr, 2.0f);
+            font_draw_text_shadow(r, (CZ_SCREEN_W - hw) * 0.5f, 60, hdr, 2.0f, 255, 232, 126, 255);
 
             const char *diff_names[3] = { "Peaceful", "Normal", "Hard" };
             char lines[9][64];
@@ -641,17 +820,17 @@ void menus_render(GameState *gs) {
             snprintf(lines[8], 64, "Save & Quit to Title");
 
             for (int i = 0; i < 9; i++) {
-                float y = 108.0f + (float)i * 32.0f;
-                bool sel = (i == ui->cursor);
-                if (sel) renderer_draw_rect(r, 146, y - 4, 348, 22, 65, 115, 78, 235);
-                font_draw_text_shadow(r, 162, y, lines[i], 1.3f, sel ? 255 : 210, sel ? 255 : 215, sel ? 185 : 225, 255);
+                float y = 98.0f + (float)i * 35.0f;
+                draw_button(r, 144, y, 352, 27, lines[i], 1.25f, i == ui->cursor, false);
             }
             break;
         }
 
         case SCREEN_SETTINGS: {
-            draw_panel(r, 120, 44, 400, 386, 235);
-            font_draw_text_shadow(r, 235, 58, "SETTINGS", 2.0f, 160, 220, 255, 255);
+            draw_panel(r, 112, 36, 416, 404, 242);
+            const char *hdr = "SETTINGS";
+            float hw = font_measure_width(hdr, 2.0f);
+            font_draw_text_shadow(r, (CZ_SCREEN_W - hw) * 0.5f, 50, hdr, 2.0f, 150, 224, 255, 255);
 
             char lines[10][64];
             snprintf(lines[0], 64, "Render Distance: %d chunks", gs->settings.render_distance);
@@ -666,102 +845,130 @@ void menus_render(GameState *gs) {
             snprintf(lines[9], 64, "Back");
 
             for (int i = 0; i < 10; i++) {
-                float y = 96.0f + (float)i * 31.0f;
-                bool sel = (i == ui->cursor);
-                if (sel) renderer_draw_rect(r, 136, y - 4, 368, 22, 65, 105, 135, 235);
-                font_draw_text_shadow(r, 152, y, lines[i], 1.25f, sel ? 255 : 210, sel ? 255 : 215, sel ? 185 : 225, 255);
+                float y = 88.0f + (float)i * 34.0f;
+                draw_button(r, 132, y, 376, 26, lines[i], 1.2f, i == ui->cursor, false);
             }
             break;
         }
 
         case SCREEN_INVENTORY:
         case SCREEN_CRAFTING: {
-            draw_panel(r, 24, 34, 592, 412, 235);
-            font_draw_text_shadow(r, 40, 46,
+            draw_panel(r, 22, 30, 596, 420, 242);
+            font_draw_text_shadow(r, 38, 42,
                                   ui->crafting_at_table ? "CRAFTING TABLE & INVENTORY" : "INVENTORY & CRAFTING",
-                                  1.5f, 255, 235, 140, 255);
-            font_draw_text_shadow(r, 40, 66, "L1/R1: Switch Panel   A: Move/Craft   B/X: Close", 1.0f, 180, 195, 215, 255);
+                                  1.5f, 255, 232, 136, 255);
+            font_draw_text_shadow(r, 38, 62, "L1/R1: Switch Panel   A: Move/Craft   B/X: Close", 1.0f, 185, 198, 218, 255);
+
+            /* Divider line between left Inventory and right Recipe Book */
+            renderer_draw_rect(r, 324, 80, 2, 356, 18, 20, 26, 240);
+            renderer_draw_rect(r, 326, 80, 1, 356, 78, 84, 98, 180);
 
             /* Left panel: Armor + Backpack (27) + Hotbar (9) */
             const float sz = 28.0f;
             const float gap = 3.0f;
-            const float lx = 38.0f;
-            font_draw_text_shadow(r, lx, 88, g_focus_recipes ? "Inventory" : "> Inventory", 1.2f, 220, 235, 255, 255);
+            const float lx = 36.0f;
+            font_draw_text_shadow(r, lx, 84, g_focus_recipes ? "Inventory" : "> Inventory", 1.2f,
+                                  g_focus_recipes ? 180 : 240, g_focus_recipes ? 190 : 248, g_focus_recipes ? 205 : 255, 255);
 
             /* Armor row (slots 36..39) */
             for (int a = 0; a < ARMOR_SLOTS; a++) {
                 int idx = INV_TOTAL_SLOTS + a;
                 float sx = lx + (float)a * (sz + gap);
-                float sy = 108.0f;
+                float sy = 104.0f;
                 draw_slot_box(r, sx, sy, sz, !g_focus_recipes && ui->inv_cursor == idx, ui->inv_grabbed_slot == idx);
-                draw_item_icon(r, &gs->player.inv.armor[a], sx + 2, sy + 2, sz - 4);
+                draw_item_icon(r, &gs->player.inv.armor[a], sx + 3, sy + 3, sz - 6);
             }
-            font_draw_text_shadow(r, lx + 132, 118, "Armor Slots", 1.0f, 165, 175, 195, 255);
+            font_draw_text_shadow(r, lx + 132, 114, "Armor Slots", 1.0f, 175, 186, 206, 255);
 
             /* Backpack 3x9 (slots 9..35) */
             for (int row = 0; row < 3; row++) {
                 for (int col = 0; col < 9; col++) {
                     int idx = HOTBAR_SLOTS + row * 9 + col;
                     float sx = lx + (float)col * (sz + gap);
-                    float sy = 152.0f + (float)row * (sz + gap);
+                    float sy = 148.0f + (float)row * (sz + gap);
                     draw_slot_box(r, sx, sy, sz, !g_focus_recipes && ui->inv_cursor == idx, ui->inv_grabbed_slot == idx);
-                    draw_item_icon(r, &gs->player.inv.slots[idx], sx + 2, sy + 2, sz - 4);
+                    draw_item_icon(r, &gs->player.inv.slots[idx], sx + 3, sy + 3, sz - 6);
                 }
             }
 
             /* Hotbar 1x9 (slots 0..8) */
+            font_draw_text_shadow(r, lx, 246, "Hotbar", 1.0f, 165, 176, 196, 255);
             for (int col = 0; col < 9; col++) {
                 float sx = lx + (float)col * (sz + gap);
-                float sy = 258.0f;
+                float sy = 260.0f;
                 draw_slot_box(r, sx, sy, sz, !g_focus_recipes && ui->inv_cursor == col, ui->inv_grabbed_slot == col);
-                draw_item_icon(r, &gs->player.inv.slots[col], sx + 2, sy + 2, sz - 4);
+                draw_item_icon(r, &gs->player.inv.slots[col], sx + 3, sy + 3, sz - 6);
             }
 
-            /* Selected item info */
+            /* Selected item info card */
+            draw_inset_panel(r, lx, 304, 276, 52, 230);
             if (!g_focus_recipes) {
                 ItemStack *cur = get_inv_slot_ptr(&gs->player, ui->inv_cursor);
                 if (cur && cur->id != ITEM_NONE) {
                     const ItemDef *d = item_get_def(cur->id);
-                    font_draw_text_shadow(r, lx, 304, d && d->name ? d->name : "Item", 1.2f, 255, 240, 170, 255);
+                    draw_item_icon(r, cur, lx + 8, 314, 28);
+                    font_draw_text_shadow(r, lx + 44, 316, d && d->name ? d->name : "Item", 1.25f, 255, 240, 165, 255);
+                    char qty[32];
+                    snprintf(qty, sizeof(qty), "Count: %d", cur->count);
+                    font_draw_text_shadow(r, lx + 44, 334, qty, 1.0f, 190, 204, 224, 255);
+                } else {
+                    font_draw_text_shadow(r, lx + 10, 324, "Empty Slot", 1.0f, 130, 140, 156, 255);
                 }
+            } else {
+                font_draw_text_shadow(r, lx + 10, 324, "Press A to Craft Selected Recipe", 1.0f, 150, 238, 158, 255);
             }
 
-            /* Right panel: Recipe Book */
-            const float rx = 340.0f;
-            font_draw_text_shadow(r, rx, 88, g_focus_recipes ? "> Recipe Book" : "Recipe Book", 1.2f, 170, 245, 170, 255);
+            /* Right panel: Recipe Book with 16x16 pixel-art item icons */
+            const float rx = 338.0f;
+            font_draw_text_shadow(r, rx, 84, g_focus_recipes ? "> Recipe Book" : "Recipe Book", 1.2f,
+                                  g_focus_recipes ? 150 : 140, g_focus_recipes ? 255 : 215, g_focus_recipes ? 155 : 148, 255);
+
             int rcount = crafting_get_recipe_count();
-            int visible = 10;
+            int visible = 9;
             for (int i = 0; i < visible && (g_recipe_scroll + i) < rcount; i++) {
                 int ridx = g_recipe_scroll + i;
                 const CraftingRecipe *rec = crafting_get_recipe(ridx);
                 if (!rec) continue;
                 bool can = crafting_can_craft(&gs->player.inv, rec, ui->crafting_at_table);
                 bool sel = g_focus_recipes && (ridx == g_recipe_cursor);
-                float ry = 108.0f + (float)i * 24.0f;
-                if (sel) renderer_draw_rect(r, rx - 4, ry - 2, 260, 22, 65, 115, 78, 235);
+                float ry = 104.0f + (float)i * 26.0f;
+
+                if (sel) {
+                    renderer_draw_rect(r, rx - 3, ry - 1, 268, 24, 52, 114, 70, 240);
+                    renderer_draw_rect(r, rx - 3, ry - 1, 268, 1, 130, 220, 148, 240);
+                } else {
+                    renderer_draw_rect(r, rx - 3, ry - 1, 268, 24, can ? 34 : 26, can ? 46 : 30, can ? 40 : 38, 185);
+                }
+
+                /* Mini inset slot + 16x16 item icon */
+                draw_slot_box(r, rx, ry + 1, 20, false, false);
+                draw_item_icon_by_id(r, rec->output_item, rx + 2, ry + 3, 16);
+
                 char rline[64];
                 snprintf(rline, sizeof(rline), "%s x%d%s", rec->name ? rec->name : "Recipe",
                          rec->output_count, rec->requires_table ? " [T]" : "");
-                font_draw_text_shadow(r, rx, ry + 3, rline, 1.0f,
-                                      can ? 150 : 125, can ? 255 : 130, can ? 150 : 140, 255);
+                font_draw_text_shadow(r, rx + 26, ry + 7, rline, 1.0f,
+                                      can ? 235 : 138, can ? 255 : 144, can ? 220 : 156, 255);
             }
 
-            /* Ingredients preview for highlighted recipe */
+            /* Styled Inset Ingredients Box */
             if (rcount > 0 && g_recipe_cursor < rcount) {
                 const CraftingRecipe *rec = crafting_get_recipe(g_recipe_cursor);
                 if (rec) {
-                    renderer_draw_rect(r, rx - 4, 356, 260, 72, 14, 16, 20, 220);
-                    font_draw_text_shadow(r, rx, 362, "Ingredients:", 1.0f, 220, 220, 235, 255);
+                    draw_inset_panel(r, rx - 3, 344, 268, 92, 235);
+                    font_draw_text_shadow(r, rx + 4, 350, "Ingredients:", 1.0f, 255, 228, 136, 255);
                     for (int k = 0; k < rec->num_ingredients && k < MAX_RECIPE_INGREDIENTS; k++) {
                         const ItemDef *id_def = item_get_def(rec->ingredients[k].item);
                         int have = inventory_count_item(&gs->player.inv, rec->ingredients[k].item);
+                        float iy = 365.0f + (float)k * 17.0f;
+                        draw_item_icon_by_id(r, rec->ingredients[k].item, rx + 6, iy - 2, 14);
                         char ing[64];
-                        snprintf(ing, sizeof(ing), "- %s (%d/%d)",
+                        snprintf(ing, sizeof(ing), "%s (%d/%d)",
                                  (id_def && id_def->name) ? id_def->name : "?",
                                  have, rec->ingredients[k].count);
                         bool ok = (have >= rec->ingredients[k].count);
-                        font_draw_text_shadow(r, rx + 4, 376.0f + (float)k * 12.0f, ing, 1.0f,
-                                              ok ? 140 : 240, ok ? 245 : 120, ok ? 140 : 120, 255);
+                        font_draw_text_shadow(r, rx + 24, iy + 1, ing, 1.0f,
+                                              ok ? 132 : 246, ok ? 245 : 122, ok ? 142 : 122, 255);
                     }
                 }
             }
@@ -769,39 +976,37 @@ void menus_render(GameState *gs) {
         }
 
         case SCREEN_FURNACE: {
-            draw_panel(r, 120, 54, 400, 360, 235);
+            draw_panel(r, 120, 54, 400, 360, 240);
             font_draw_text_shadow(r, 255, 68, "FURNACE", 1.8f, 255, 190, 110, 255);
             BlockEntity *be = world_get_block_entity(gs->world, ui->open_be_x, ui->open_be_y, ui->open_be_z);
             const float sz = 32.0f;
             if (be && be->type == BE_FURNACE) {
                 draw_slot_box(r, 200, 106, sz, ui->inv_cursor == 0, ui->inv_grabbed_slot == 0);
-                draw_item_icon(r, &be->data.furnace.input, 202, 108, sz - 4);
+                draw_item_icon(r, &be->data.furnace.input, 203, 109, sz - 6);
                 font_draw_text_shadow(r, 152, 116, "Input", 1.0f, 210, 215, 225, 255);
 
                 draw_slot_box(r, 200, 154, sz, ui->inv_cursor == 1, ui->inv_grabbed_slot == 1);
-                draw_item_icon(r, &be->data.furnace.fuel, 202, 156, sz - 4);
+                draw_item_icon(r, &be->data.furnace.fuel, 203, 157, sz - 6);
                 font_draw_text_shadow(r, 156, 164, "Fuel", 1.0f, 210, 215, 225, 255);
 
-                /* Progress flame & arrow */
                 float burn_f = be->data.furnace.burn_max > 0
                     ? (float)be->data.furnace.burn_ticks / (float)be->data.furnace.burn_max : 0.0f;
                 float cook_f = be->data.furnace.cook_max > 0
                     ? (float)be->data.furnace.cook_ticks / (float)be->data.furnace.cook_max : 0.0f;
-                renderer_draw_rect(r, 256, 158, 22, 22, 30, 25, 20, 220);
+                draw_inset_panel(r, 256, 158, 22, 22, 230);
                 if (burn_f > 0.0f) {
                     renderer_draw_rect(r, 258, 178 - 18.0f * burn_f, 18, 18.0f * burn_f, 255, 130, 35, 255);
                 }
-                renderer_draw_rect(r, 256, 118, 44, 8, 35, 38, 44, 220);
+                draw_inset_panel(r, 256, 118, 44, 8, 230);
                 if (cook_f > 0.0f) {
-                    renderer_draw_rect(r, 256, 118, 44.0f * cook_f, 8, 120, 235, 130, 255);
+                    renderer_draw_rect(r, 257, 119, 42.0f * cook_f, 6, 120, 235, 130, 255);
                 }
 
                 draw_slot_box(r, 320, 106, sz, ui->inv_cursor == 2, ui->inv_grabbed_slot == 2);
-                draw_item_icon(r, &be->data.furnace.output, 322, 108, sz - 4);
+                draw_item_icon(r, &be->data.furnace.output, 323, 109, sz - 6);
                 font_draw_text_shadow(r, 360, 116, "Output", 1.0f, 210, 215, 225, 255);
             }
 
-            /* Player inventory */
             for (int row = 0; row < 4; row++) {
                 for (int col = 0; col < 9; col++) {
                     int inv_idx = (row == 3) ? col : (HOTBAR_SLOTS + row * 9 + col);
@@ -809,14 +1014,14 @@ void menus_render(GameState *gs) {
                     float sx = 156.0f + (float)col * 36.0f;
                     float sy = 216.0f + (float)row * 38.0f;
                     draw_slot_box(r, sx, sy, sz, ui->inv_cursor == cur_idx, ui->inv_grabbed_slot == cur_idx);
-                    draw_item_icon(r, &gs->player.inv.slots[inv_idx], sx + 2, sy + 2, sz - 4);
+                    draw_item_icon(r, &gs->player.inv.slots[inv_idx], sx + 3, sy + 3, sz - 6);
                 }
             }
             break;
         }
 
         case SCREEN_CHEST: {
-            draw_panel(r, 120, 34, 400, 412, 235);
+            draw_panel(r, 120, 34, 400, 412, 240);
             font_draw_text_shadow(r, 275, 48, "CHEST", 1.8f, 240, 200, 120, 255);
             BlockEntity *be = world_get_block_entity(gs->world, ui->open_be_x, ui->open_be_y, ui->open_be_z);
             const float sz = 30.0f;
@@ -827,7 +1032,7 @@ void menus_render(GameState *gs) {
                         float sx = 160.0f + (float)col * 35.0f;
                         float sy = 80.0f + (float)row * 35.0f;
                         draw_slot_box(r, sx, sy, sz, ui->inv_cursor == idx, ui->inv_grabbed_slot == idx);
-                        draw_item_icon(r, &be->data.chest.slots[idx], sx + 2, sy + 2, sz - 4);
+                        draw_item_icon(r, &be->data.chest.slots[idx], sx + 3, sy + 3, sz - 6);
                     }
                 }
             }
@@ -839,14 +1044,14 @@ void menus_render(GameState *gs) {
                     float sx = 160.0f + (float)col * 35.0f;
                     float sy = 218.0f + (float)row * 36.0f + (row == 3 ? 8.0f : 0.0f);
                     draw_slot_box(r, sx, sy, sz, ui->inv_cursor == cur_idx, ui->inv_grabbed_slot == cur_idx);
-                    draw_item_icon(r, &gs->player.inv.slots[inv_idx], sx + 2, sy + 2, sz - 4);
+                    draw_item_icon(r, &gs->player.inv.slots[inv_idx], sx + 3, sy + 3, sz - 6);
                 }
             }
             break;
         }
 
         case SCREEN_CREATIVE_CATALOG: {
-            draw_panel(r, 90, 44, 460, 380, 235);
+            draw_panel(r, 90, 44, 460, 380, 240);
             font_draw_text_shadow(r, 195, 58, "CREATIVE CATALOG", 1.8f, 130, 235, 255, 255);
             font_draw_text_shadow(r, 130, 82, "A: Put in Selected Hotbar Slot   B/X: Close", 1.0f, 190, 200, 215, 255);
 
@@ -866,8 +1071,7 @@ void menus_render(GameState *gs) {
                     float sx = 138.0f + (float)c_i * 42.0f;
                     float sy = 112.0f + (float)r_i * 44.0f;
                     draw_slot_box(r, sx, sy, sz, idx == g_catalog_cursor, false);
-                    ItemStack tmp = { (ItemId)valid_items[idx], 1, 0 };
-                    draw_item_icon(r, &tmp, sx + 3, sy + 3, sz - 6);
+                    draw_item_icon_by_id(r, (ItemId)valid_items[idx], sx + 4, sy + 4, sz - 8);
                 }
             }
             if (nvalid > 0 && g_catalog_cursor < nvalid) {
@@ -880,7 +1084,7 @@ void menus_render(GameState *gs) {
         }
 
         case SCREEN_GAMEOVER: {
-            renderer_draw_rect(r, 0, 0, CZ_SCREEN_W, CZ_SCREEN_H, 165, 20, 20, 145);
+            renderer_draw_rect(r, 0, 0, CZ_SCREEN_W, CZ_SCREEN_H, 165, 20, 20, 150);
             const char *msg = "YOU DIED!";
             float mw = font_measure_width(msg, 3.0f);
             font_draw_text_shadow(r, (CZ_SCREEN_W - mw) * 0.5f, 150, msg, 3.0f, 255, 95, 95, 255);
@@ -896,7 +1100,7 @@ void menus_render(GameState *gs) {
         }
 
         case SCREEN_BUTTON_TEST: {
-            draw_panel(r, 24, 24, 592, 432, 240);
+            draw_panel(r, 24, 24, 592, 432, 242);
             font_draw_text_shadow(r, 40, 38, "R36S CONTROLLER & BUTTON TEST", 1.5f, 130, 235, 255, 255);
             font_draw_text_shadow(r, 40, 58, "Press START to return", 1.0f, 200, 210, 220, 255);
 
@@ -923,8 +1127,9 @@ void menus_render(GameState *gs) {
             }
 
             font_draw_text_shadow(r, 40, 262, "Recent Raw Events:", 1.2f, 200, 220, 245, 255);
+            draw_inset_panel(r, 40, 280, 560, 156, 230);
             for (int i = 0; i < gs->input.last_event_count && i < 8; i++) {
-                font_draw_text_shadow(r, 48, 282.0f + (float)i * 16.0f, gs->input.last_events[i], 1.0f, 210, 215, 225, 255);
+                font_draw_text_shadow(r, 48, 288.0f + (float)i * 18.0f, gs->input.last_events[i], 1.0f, 210, 215, 225, 255);
             }
             break;
         }

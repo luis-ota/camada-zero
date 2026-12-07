@@ -181,11 +181,24 @@ int main(int argc, char **argv) {
     gs->running = true;
     init_default_settings(&gs->settings);
 
-    const char *home = getenv("HOME");
-    if (home && home[0]) {
-        snprintf(gs->save_dir, sizeof(gs->save_dir), "%s/.camada-zero-save", home);
+    const char *cli_save_dir = NULL;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--save-dir") == 0 && i + 1 < argc) {
+            cli_save_dir = argv[++i];
+        } else if (strncmp(argv[i], "--save-dir=", 11) == 0) {
+            cli_save_dir = argv[i] + 11;
+        }
+    }
+
+    if (cli_save_dir && cli_save_dir[0]) {
+        snprintf(gs->save_dir, sizeof(gs->save_dir), "%s", cli_save_dir);
     } else {
-        snprintf(gs->save_dir, sizeof(gs->save_dir), "./save");
+        const char *home = getenv("HOME");
+        if (home && home[0]) {
+            snprintf(gs->save_dir, sizeof(gs->save_dir), "%s/.camada-zero-save", home);
+        } else {
+            snprintf(gs->save_dir, sizeof(gs->save_dir), "./save");
+        }
     }
     ensure_dir(gs->save_dir);
 
