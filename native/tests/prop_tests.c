@@ -724,6 +724,229 @@ static void prop_skeleton_arrow_hits_player(void) {
     world_destroy(w);
 }
 
+/* -------------------------------------------------------------------------
+ * Property 13: Death Drops Persist Across Respawn & Unloaded Chunks
+ * ------------------------------------------------------------------------- */
+static void prop_death_drops_persist(void) {
+    World *w = world_create(1337, NULL);
+    wait_chunk_ready(w, 0, 0);
+    for (int x = 0; x < 16; x++) {
+        for (int z = 0; z < 16; z++) {
+            world_set_block(w, x, 60, z, BLOCK_STONE, 0);
+            for (int y = 61; y <= 65; y++) world_set_block(w, x, y, z, BLOCK_AIR, 0);
+        }
+    }
+
+    GameState gs;
+    memset(&gs, 0, sizeof(gs));
+    gs.world = w;
+    gs.mode = GAMEMODE_SURVIVAL;
+    gs.difficulty = DIFF_NORMAL;
+    player_init(&gs.player, 8.5f, 61.0f, 8.5f, GAMEMODE_SURVIVAL);
+    gs.player.spawn_x = 1000.5f;
+    gs.player.spawn_y = 70.0f;
+    gs.player.spawn_z = 1000.5f;
+
+    memset(&gs.player.inv, 0, sizeof(gs.player.inv));
+    inventory_add_item(&gs.player.inv, ITEM_APPLE, 4, 0);
+    inventory_add_item(&gs.player.inv, ITEM_IRON_INGOT, 3, 0);
+    inventory_add_item(&gs.player.inv, ITEM_DIAMOND_PICKAXE, 1, 1000);
+    gs.player.inv.armor[0] = (ItemStack){ ITEM_IRON_HELMET, 1, 150 };
+
+    /* Die and drop all items */
+    player_damage(&gs, 50.0f, 0.0f, 0.0f, 0.0f);
+    PROP_ASSERT(gs.player.dead, "Fatal damage kills player");
+
+    int active_before = 0;
+    int total_count_before = 0;
+    for (int i = 0; i < MAX_DROPPED_ITEMS; i++) {
+        if (gs.dropped_items[i].active) {
+            active_before++;
+            total_count_before += gs.dropped_items[i].stack.count;
+            PROP_ASSERT(gs.dropped_items[i].y >= 61.0f, "Death drops start above solid ground");
+        }
+    }
+    PROP_ASSERT(total_count_before == 9, "All 9 inventory+armor items dropped on death");
+
+    /* Respawn far away (unloading chunk 0,0) and simulate 60s */
+    player_respawn(&gs);
+    PROP_ASSERT(!gs.player.dead, "Player respawned");
+    world_update_streaming(w, gs.player.x, gs.player.z, 1);
+
+    for (int tick = 0; tick < 600; tick++) {
+        dropped_items_update(&gs, 0.1f);
+    }
+
+    int total_count_after = 0;
+    for (int i = 0; i < MAX_DROPPED_ITEMS; i++) {
+        if (gs.dropped_items[i].active) {
+            total_count_after += gs.dropped_items[i].stack.count;
+            PROP_ASSERT(gs.dropped_items[i].y >= 60.5f, "Unloaded death drops never fall into void");
+        }
+    }
+    PROP_ASSERT(total_count_after == total_count_before, "All death drops persist after 60s");
+    (void)active_before;
+
+    world_destroy(w);
+}
+
+/* -------------------------------------------------------------------------
+ * Property 14: Cross-Chunk Torch Light Removal & Neighbor Preservation
+ * ------------------------------------------------------------------------- */
+static void prop_torch_light_removal_across_chunks(void) {
+    World *w = world_create(4242, NULL);
+    wait_chunk_ready(w, 0, 0);
+    wait_chunk_ready(w, 1, 0);
+
+    Chunk *c0 = world_get_chunk(w, 0, 0);
+    Chunk *c1 = world_get_chunk(w, 1, 0);
+    PROP_ASSERT(c0 && c1, "Both border chunks loaded");
+
+    /* Clear any worldgen torches/lava and zero block light in both chunks */
+    for (int x = 0; x < 32; x++) {
+        for (int z = 0; z < 16; z++) {
+            world_set_block(w, x, 60, z, BLOCK_STONE, 0);
+            for (int y = 61; y < CHUNK_H; y++) {
+                world_set_block(w, x, y, z, BLOCK_AIR, 0);
+            }
+        }
+    }
+    for (int i = 0; i < CHUNK_VOLUME; i++) {
+        c0->light[i] = light_pack(light_get_sky(c0->light[i]), 0);
+        c1->light[i] = light_pack(light_get_sky(c1->light[i]), 0);
+    }
+
+    /* Place torch on chunk border (15, 61, 8) */
+    world_set_block(w, 15, 61, 8, BLOCK_TORCH, 0);
+    lighting_update_at(w, 15, 61, 8);
+    PROP_ASSERT(light_get_block(world_get_light(w, 15, 61, 8)) == 14, "Torch sets block light 14");
+    PROP_ASSERT(light_get_block(world_get_light(w, 16, 61, 8)) == 13, "Torch light crosses into neighbor chunk");
+
+    /* Break torch and verify ZERO residual block light in either chunk */
+    world_set_block(w, 15, 61, 8, BLOCK_AIR, 0);
+    lighting_update_at(w, 15, 61, 8);
+    for (int i = 0; i < CHUNK_VOLUME; i++) {
+        PROP_ASSERT(light_get_block(c0->light[i]) == 0, "Chunk 0 has zero residual block light");
+        PROP_ASSERT(light_get_block(c1->light[i]) == 0, "Chunk 1 has zero residual block light");
+    }
+
+    /* Place two nearby torches (15,61,8) and (18,61,8), break first, verify second preserved */
+    world_set_block(w, 15, 61, 8, BLOCK_TORCH, 0);
+    lighting_update_at(w, 15, 61, 8);
+    world_set_block(w, 18, 61, 8, BLOCK_TORCH, 0);
+    lighting_update_at(w, 18, 61, 8);
+
+    world_set_block(w, 15, 61, 8, BLOCK_AIR, 0);
+    lighting_update_at(w, 15, 61, 8);
+    PROP_ASSERT(light_get_block(world_get_light(w, 18, 61, 8)) == 14, "Second torch keeps light 14");
+    PROP_ASSERT(light_get_block(world_get_light(w, 17, 61, 8)) == 13, "Second torch re-fills neighbor");
+
+    world_destroy(w);
+}
+
+/* -------------------------------------------------------------------------
+ * Property 15: Item & Torch Placement Rules (Support, AABB, Auto-Pop)
+ * ------------------------------------------------------------------------- */
+static void prop_item_placement_rules(void) {
+    World *w = world_create(5555, NULL);
+    wait_chunk_ready(w, 0, 0);
+    for (int x = 0; x < 16; x++) {
+        for (int z = 0; z < 16; z++) {
+            world_set_block(w, x, 60, z, BLOCK_STONE, 0);
+            for (int y = 61; y <= 66; y++) world_set_block(w, x, y, z, BLOCK_AIR, 0);
+        }
+    }
+
+    GameState gs;
+    memset(&gs, 0, sizeof(gs));
+    gs.world = w;
+    gs.mode = GAMEMODE_SURVIVAL;
+    gs.difficulty = DIFF_NORMAL;
+    player_init(&gs.player, 8.5f, 61.0f, 8.5f, GAMEMODE_SURVIVAL);
+
+    /* 1. Torch cannot be placed on ceiling */
+    world_set_block(w, 8, 64, 8, BLOCK_STONE, 0);
+    gs.player.x = 8.5f; gs.player.y = 61.0f; gs.player.z = 8.5f;
+    gs.player.yaw = 0.0f; gs.player.pitch = 1.50f;
+    gs.player.inv.slots[0] = (ItemStack){ (ItemId)BLOCK_TORCH, 8, 0 };
+    gs.player.inv.selected_hotbar = 0;
+    gs.player.place_cooldown = 0.0f;
+    gs.input.down[ACT_L1] = true; gs.input.pressed[ACT_L1] = true;
+    gameplay_update_interaction(&gs, 0.016f);
+    PROP_ASSERT(world_get_block(w, 8, 63, 8) == BLOCK_AIR, "Torch cannot be placed on ceiling");
+    world_set_block(w, 8, 64, 8, BLOCK_AIR, 0);
+
+    /* 2. Torch cannot be placed on leaves */
+    world_set_block(w, 8, 60, 10, BLOCK_OAK_LEAVES, 0);
+    gs.player.x = 8.5f; gs.player.y = 61.0f; gs.player.z = 10.5f;
+    gs.player.yaw = 0.0f; gs.player.pitch = -1.50f;
+    gs.player.place_cooldown = 0.0f;
+    gameplay_update_interaction(&gs, 0.016f);
+    PROP_ASSERT(world_get_block(w, 8, 61, 10) == BLOCK_AIR, "Torch cannot be placed on leaves");
+
+    /* 3. Solid block rejects suffocating placement inside player AABB */
+    gs.player.x = 8.5f; gs.player.y = 61.0f; gs.player.z = 8.5f;
+    gs.player.yaw = 0.0f; gs.player.pitch = -1.50f;
+    gs.player.inv.slots[0] = (ItemStack){ (ItemId)BLOCK_STONE, 8, 0 };
+    gs.player.place_cooldown = 0.0f;
+    gameplay_update_interaction(&gs, 0.016f);
+    PROP_ASSERT(world_get_block(w, 8, 61, 8) == BLOCK_AIR, "Solid block cannot suffocate player");
+
+    /* 4. Non-solid torch bypasses player AABB and places at feet */
+    gs.player.inv.slots[0] = (ItemStack){ (ItemId)BLOCK_TORCH, 8, 0 };
+    gs.player.place_cooldown = 0.0f;
+    gameplay_update_interaction(&gs, 0.016f);
+    PROP_ASSERT(world_get_block(w, 8, 61, 8) == BLOCK_TORCH, "Torch bypasses player AABB and places");
+    PROP_ASSERT(light_get_block(world_get_light(w, 8, 61, 8)) == 14, "Placed torch lights up");
+
+    /* 5. Breaking support block underneath pops torch and clears light */
+    gs.input.down[ACT_L1] = false; gs.input.pressed[ACT_L1] = false;
+    gs.player.x = 6.5f; gs.player.y = 61.0f; gs.player.z = 8.5f;
+    gs.player.yaw = (float)M_PI * 0.5f; /* +X toward (8, 60, 8) */
+    gs.player.pitch = -0.60f;
+    gs.player.inv.slots[0] = (ItemStack){ ITEM_DIAMOND_PICKAXE, 1, 1500 };
+    gs.input.down[ACT_R1] = true;
+    for (int t = 0; t < 120; t++) {
+        gameplay_update_interaction(&gs, 0.033f);
+        if (world_get_block(w, 8, 60, 8) == BLOCK_AIR) break;
+    }
+    gs.input.down[ACT_R1] = false;
+    PROP_ASSERT(world_get_block(w, 8, 60, 8) == BLOCK_AIR, "Support stone broken");
+    PROP_ASSERT(world_get_block(w, 8, 61, 8) == BLOCK_AIR, "Unsupported torch auto-popped");
+    PROP_ASSERT(light_get_block(world_get_light(w, 8, 61, 8)) == 0, "Popped torch light cleared");
+
+    /* 6. Seeds only on farmland; Cactus only on sand */
+    world_set_block(w, 4, 60, 4, BLOCK_GRASS, 0);
+    gs.player.x = 4.5f; gs.player.y = 61.0f; gs.player.z = 4.5f;
+    gs.player.pitch = -1.50f;
+    gs.player.inv.slots[0] = (ItemStack){ ITEM_WHEAT_SEEDS, 4, 0 };
+    gs.input.down[ACT_L1] = true; gs.input.pressed[ACT_L1] = true;
+    gs.player.place_cooldown = 0.0f;
+    gameplay_update_interaction(&gs, 0.016f);
+    PROP_ASSERT(world_get_block(w, 4, 61, 4) == BLOCK_AIR, "Seeds rejected on grass");
+
+    world_set_block(w, 4, 60, 4, BLOCK_FARMLAND, 0);
+    gs.player.place_cooldown = 0.0f;
+    gameplay_update_interaction(&gs, 0.016f);
+    PROP_ASSERT(world_get_block(w, 4, 61, 4) == BLOCK_WHEAT, "Seeds plant wheat on farmland");
+
+    world_set_block(w, 4, 61, 4, BLOCK_AIR, 0);
+    world_set_block(w, 4, 60, 4, BLOCK_GRASS, 0);
+    gs.player.inv.slots[0] = (ItemStack){ (ItemId)BLOCK_CACTUS, 4, 0 };
+    gs.player.place_cooldown = 0.0f;
+    gameplay_update_interaction(&gs, 0.016f);
+    PROP_ASSERT(world_get_block(w, 4, 61, 4) == BLOCK_AIR, "Cactus rejected on grass");
+
+    world_set_block(w, 4, 60, 4, BLOCK_SAND, 0);
+    gs.player.x = 2.5f; gs.player.y = 61.0f; gs.player.z = 4.5f;
+    gs.player.yaw = (float)M_PI * 0.5f; gs.player.pitch = -0.68f;
+    gs.player.place_cooldown = 0.0f;
+    gameplay_update_interaction(&gs, 0.016f);
+    PROP_ASSERT(world_get_block(w, 4, 61, 4) == BLOCK_CACTUS, "Cactus placed on sand");
+
+    world_destroy(w);
+}
+
 int main(void) {
     double t0 = platform_get_time_sec();
     blocks_init();
@@ -764,7 +987,16 @@ int main(void) {
     prop_skeleton_arrow_hits_player();
     printf("PASS prop_skeleton_arrow_hits_player (20 trials)\n");
 
+    prop_death_drops_persist();
+    printf("PASS prop_death_drops_persist\n");
+
+    prop_torch_light_removal_across_chunks();
+    printf("PASS prop_torch_light_removal_across_chunks\n");
+
+    prop_item_placement_rules();
+    printf("PASS prop_item_placement_rules\n");
+
     double elapsed = platform_get_time_sec() - t0;
-    printf("ALL 12 PROPERTY SUITES PASSED (%d assertions) in %.3fs\n", g_checks, elapsed);
+    printf("ALL 15 PROPERTY SUITES PASSED (%d assertions) in %.3fs\n", g_checks, elapsed);
     return 0;
 }

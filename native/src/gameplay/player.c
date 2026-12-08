@@ -192,15 +192,19 @@ void player_damage(GameState *gs, float amount, float kb_x, float kb_y, float kb
         p->dead = true;
         p->breaking = false;
         /* Drop inventory and armor on death in Survival */
+        float drop_y = (p->y > 1.0f ? p->y : 1.0f) + 0.5f;
         for (int i = 0; i < INV_TOTAL_SLOTS; i++) {
             if (p->inv.slots[i].id != ITEM_NONE && p->inv.slots[i].count > 0) {
-                dropped_items_spawn(gs, p->x, p->y + 0.5f, p->z, p->inv.slots[i]);
+                float ox = ((float)((i * 7) % 11) - 5.0f) * 0.08f;
+                float oz = ((float)((i * 13) % 11) - 5.0f) * 0.08f;
+                dropped_items_spawn(gs, p->x + ox, drop_y, p->z + oz, p->inv.slots[i]);
                 memset(&p->inv.slots[i], 0, sizeof(ItemStack));
             }
         }
         for (int i = 0; i < ARMOR_SLOTS; i++) {
             if (p->inv.armor[i].id != ITEM_NONE && p->inv.armor[i].count > 0) {
-                dropped_items_spawn(gs, p->x, p->y + 0.5f, p->z, p->inv.armor[i]);
+                float ox = ((float)(i - 1)) * 0.12f;
+                dropped_items_spawn(gs, p->x + ox, drop_y, p->z, p->inv.armor[i]);
                 memset(&p->inv.armor[i], 0, sizeof(ItemStack));
             }
         }

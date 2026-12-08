@@ -141,6 +141,115 @@ static void drop_block_items(GameState *gs, int32_t bx, int32_t by, int32_t bz, 
     }
 }
 
+static bool is_torch_support(const World *w, int32_t x, int32_t y, int32_t z) {
+    if (y < 0 || y >= CHUNK_H) return false;
+    BlockId b = world_get_block(w, x, y, z);
+    if (!block_is_solid(b)) return false;
+    if (b == BLOCK_OAK_LEAVES || b == BLOCK_BIRCH_LEAVES || b == BLOCK_SPRUCE_LEAVES ||
+        b == BLOCK_GLASS || b == BLOCK_ICE) {
+        return false;
+    }
+    return true;
+}
+
+static bool has_any_torch_support(const World *w, int32_t x, int32_t y, int32_t z) {
+    return is_torch_support(w, x, y - 1, z) ||
+           is_torch_support(w, x - 1, y, z) ||
+           is_torch_support(w, x + 1, y, z) ||
+           is_torch_support(w, x, y, z - 1) ||
+           is_torch_support(w, x, y, z + 1);
+}
+
+static bool has_solid_wall_neighbor(const World *w, int32_t x, int32_t y, int32_t z) {
+    return block_is_solid(world_get_block(w, x - 1, y, z)) ||
+           block_is_solid(world_get_block(w, x + 1, y, z)) ||
+           block_is_solid(world_get_block(w, x, y, z - 1)) ||
+           block_is_solid(world_get_block(w, x, y, z + 1));
+}
+
+static bool can_place_block_at(const World *w, BlockId place_blk, int32_t px, int32_t py, int32_t pz, int32_t hit_ny) {
+    if (py < 0 || py >= CHUNK_H) return false;
+    BlockId existing = world_get_block(w, px, py, pz);
+    if (existing != BLOCK_AIR && !block_get_def(existing)->replaceable) return false;
+
+    BlockId below = (py > 0) ? world_get_block(w, px, py - 1, pz) : BLOCK_AIR;
+    switch (place_blk) {
+        case BLOCK_TORCH:
+            if (hit_ny == -1 || block_is_fluid(existing)) return false;
+            return has_any_torch_support(w, px, py, pz);
+
+        case BLOCK_LADDER:
+            if (block_is_fluid(existing)) return false;
+            return has_solid_wall_neighbor(w, px, py, pz);
+
+        case BLOCK_FLOWER_RED:
+        case BLOCK_FLOWER_YELLOW:
+        case BLOCK_TALL_GRASS:
+            return (below == BLOCK_GRASS || below == BLOCK_DIRT);
+
+        case BLOCK_WHEAT:
+            return (below == BLOCK_FARMLAND);
+
+        case BLOCK_SUGAR_CANE:
+            if (below == BLOCK_SUGAR_CANE) return true;
+            if (below != BLOCK_SAND && below != BLOCK_DIRT && below != BLOCK_GRASS) return false;
+            return (world_get_block(w, px - 1, py - 1, pz) == BLOCK_WATER ||
+                    world_get_block(w, px + 1, py - 1, pz) == BLOCK_WATER ||
+                    world_get_block(w, px, py - 1, pz - 1) == BLOCK_WATER ||
+                    world_get_block(w, px, py - 1, pz + 1) == BLOCK_WATER);
+
+        case BLOCK_CACTUS:
+            if (below != BLOCK_SAND && below != BLOCK_CACTUS) return false;
+            return !has_solid_wall_neighbor(w, px, py, pz);
+
+        case BLOCK_BED:
+            return (py > 0 && block_is_solid(below));
+
+        case BLOCK_DOOR: {
+            if (py <= 0 || !block_is_solid(below) || py + 1 >= CHUNK_H) return false;
+            BlockId above = world_get_block(w, px, py + 1, pz);
+            return (above == BLOCK_AIR || block_get_def(above)->replaceable);
+        }
+
+        default:
+            return true;
+    }
+}
+
+static void check_break_unsupported_neighbors(GameState *gs, int32_t bx, int32_t by, int32_t bz) {
+    static const int32_t offsets[5][3] = {
+        {0, 1, 0}, {-1, 0, 0}, {1, 0, 0}, {0, 0, -1}, {0, 0, 1}
+    };
+    World *w = gs->world;
+    for (int i = 0; i < 5; i++) {
+        int32_t nx = bx + offsets[i][0];
+        int32_t ny = by + offsets[i][1];
+        int32_t nz = bz + offsets[i][2];
+        if (ny < 0 || ny >= CHUNK_H) continue;
+
+        BlockId nb = world_get_block(w, nx, ny, nz);
+        bool lost_support = false;
+        if (nb == BLOCK_TORCH) {
+            lost_support = !has_any_torch_support(w, nx, ny, nz);
+        } else if (nb == BLOCK_LADDER) {
+            lost_support = !has_solid_wall_neighbor(w, nx, ny, nz);
+        } else if (i == 0 && (nb == BLOCK_FLOWER_RED || nb == BLOCK_FLOWER_YELLOW ||
+                              nb == BLOCK_TALL_GRASS || nb == BLOCK_WHEAT ||
+                              nb == BLOCK_SUGAR_CANE || nb == BLOCK_CACTUS)) {
+            lost_support = true;
+        }
+
+        if (lost_support) {
+            if (gs->mode == GAMEMODE_SURVIVAL) {
+                drop_block_items(gs, nx, ny, nz, nb, ITEM_NONE);
+            }
+            world_set_block(w, nx, ny, nz, BLOCK_AIR, 0);
+            lighting_update_at(w, nx, ny, nz);
+            fluids_schedule_around(w, nx, ny, nz);
+        }
+    }
+}
+
 static void break_block_at(GameState *gs, int32_t bx, int32_t by, int32_t bz, BlockId blk, ItemId held_id) {
     particles_spawn_block_break(gs->particles, (float)bx + 0.5f, (float)by + 0.5f, (float)bz + 0.5f, blk, 12);
     audio_play(SFX_BREAK, gs->settings.sfx_volume);
@@ -166,6 +275,7 @@ static void break_block_at(GameState *gs, int32_t bx, int32_t by, int32_t bz, Bl
     world_set_block(gs->world, bx, by, bz, BLOCK_AIR, 0);
     lighting_update_at(gs->world, bx, by, bz);
     fluids_schedule_around(gs->world, bx, by, bz);
+    check_break_unsupported_neighbors(gs, bx, by, bz);
 }
 
 static bool ray_aabb_intersect(Vec3 orig, Vec3 dir, AABB box, float max_dist, float *out_t) {
@@ -370,6 +480,7 @@ void gameplay_update_interaction(GameState *gs, float dt) {
             if (fhit.hit && (fhit.block == BLOCK_WATER || fhit.block == BLOCK_LAVA)) {
                 ItemId filled = (fhit.block == BLOCK_WATER) ? ITEM_BUCKET_WATER : ITEM_BUCKET_LAVA;
                 world_set_block(gs->world, fhit.bx, fhit.by, fhit.bz, BLOCK_AIR, 0);
+                lighting_update_at(gs->world, fhit.bx, fhit.by, fhit.bz);
                 fluids_schedule_around(gs->world, fhit.bx, fhit.by, fhit.bz);
                 if (gs->mode == GAMEMODE_SURVIVAL) {
                     held->id = filled;
@@ -378,12 +489,14 @@ void gameplay_update_interaction(GameState *gs, float dt) {
                 return;
             }
         } else if ((held_id == ITEM_BUCKET_WATER || held_id == ITEM_BUCKET_LAVA) && p->target.hit) {
-            int32_t px = p->target.bx + p->target.nx;
-            int32_t py = p->target.by + p->target.ny;
-            int32_t pz = p->target.bz + p->target.nz;
+            const BlockDef *tdef = block_get_def(p->target.block);
+            int32_t px = tdef->replaceable ? p->target.bx : (p->target.bx + p->target.nx);
+            int32_t py = tdef->replaceable ? p->target.by : (p->target.by + p->target.ny);
+            int32_t pz = tdef->replaceable ? p->target.bz : (p->target.bz + p->target.nz);
             if (py >= 0 && py < CHUNK_H) {
                 BlockId fluid = (held_id == ITEM_BUCKET_WATER) ? BLOCK_WATER : BLOCK_LAVA;
                 world_set_block(gs->world, px, py, pz, fluid, 0);
+                lighting_update_at(gs->world, px, py, pz);
                 fluids_schedule_around(gs->world, px, py, pz);
                 if (gs->mode == GAMEMODE_SURVIVAL) {
                     held->id = ITEM_BUCKET_EMPTY;
@@ -441,8 +554,9 @@ void gameplay_update_interaction(GameState *gs, float dt) {
         int32_t px = target_def->replaceable ? p->target.bx : (p->target.bx + p->target.nx);
         int32_t py = target_def->replaceable ? p->target.by : (p->target.by + p->target.ny);
         int32_t pz = target_def->replaceable ? p->target.bz : (p->target.bz + p->target.nz);
+        int32_t hit_ny = target_def->replaceable ? 0 : p->target.ny;
 
-        if (py >= 0 && py < CHUNK_H) {
+        if (can_place_block_at(gs->world, place_blk, px, py, pz, hit_ny)) {
             float p_h = p->sneaking ? 1.5f : 1.8f;
             AABB p_box = {p->x - 0.3f, p->y, p->z - 0.3f, p->x + 0.3f, p->y + p_h, p->z + 0.3f};
             AABB b_box = {(float)px, (float)py, (float)pz, (float)(px + 1), (float)(py + 1), (float)(pz + 1)};
@@ -450,11 +564,9 @@ void gameplay_update_interaction(GameState *gs, float dt) {
             if (!block_is_solid(place_blk) || !aabb_intersects(p_box, b_box)) {
                 uint8_t meta = player_facing_dir(p->yaw);
                 if (place_blk == BLOCK_DOOR) {
-                    if (py + 1 >= CHUNK_H || world_get_block(gs->world, px, py + 1, pz) != BLOCK_AIR) {
-                        return;
-                    }
                     world_set_block(gs->world, px, py, pz, BLOCK_DOOR, meta);
                     world_set_block(gs->world, px, py + 1, pz, BLOCK_DOOR, (uint8_t)(meta | 0x08));
+                    lighting_update_at(gs->world, px, py + 1, pz);
                 } else {
                     world_set_block(gs->world, px, py, pz, place_blk, meta);
                     if (place_blk == BLOCK_CHEST) {

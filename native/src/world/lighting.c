@@ -168,9 +168,23 @@ static uint8_t get_light_cell(World *w, int32_t x, int32_t y, int32_t z, Chunk *
     return c->light[idx];
 }
 
-static inline void mark_light_dirty(Chunk *c, int y) {
-    int s = y >> 4;
-    if ((uint32_t)s < CHUNK_SECTIONS) c->section_dirty[s] = 1;
+#define UPD_Q_CAP 8192
+
+static inline void mark_light_dirty(World *w, Chunk *c, int32_t wx, int32_t wy, int32_t wz) {
+    int s = wy >> 4;
+    if ((uint32_t)s >= CHUNK_SECTIONS) return;
+    c->section_dirty[s] = 1;
+
+    int ly = wy & 15;
+    if (ly == 0 && s > 0) c->section_dirty[s - 1] = 1;
+    if (ly == 15 && s + 1 < CHUNK_SECTIONS) c->section_dirty[s + 1] = 1;
+
+    int lx = cz_mod_pos(wx, CHUNK_W);
+    int lz = cz_mod_pos(wz, CHUNK_D);
+    if (lx == 0)  { Chunk *nc = world_get_chunk(w, c->cx - 1, c->cz); if (nc) nc->section_dirty[s] = 1; }
+    if (lx == 15) { Chunk *nc = world_get_chunk(w, c->cx + 1, c->cz); if (nc) nc->section_dirty[s] = 1; }
+    if (lz == 0)  { Chunk *nc = world_get_chunk(w, c->cx, c->cz - 1); if (nc) nc->section_dirty[s] = 1; }
+    if (lz == 15) { Chunk *nc = world_get_chunk(w, c->cx, c->cz + 1); if (nc) nc->section_dirty[s] = 1; }
 }
 
 void lighting_update_at(World *w, int32_t x, int32_t y, int32_t z) {
@@ -181,9 +195,12 @@ void lighting_update_at(World *w, int32_t x, int32_t y, int32_t z) {
     if (!col_c) return;
 
     int lx = cz_mod_pos(x, CHUNK_W), lz = cz_mod_pos(z, CHUNK_D);
-    LightNode sky_rem[512], sky_add[1024], blk_rem[512], blk_add[1024];
+
+    /* Static queues keep stack tiny on musl/unkernel; lighting_update_at runs on main thread only */
+    static LightNode sky_rem[UPD_Q_CAP], sky_add[UPD_Q_CAP], blk_rem[UPD_Q_CAP], blk_add[UPD_Q_CAP];
     int s_rem_n = 0, s_add_n = 0, b_rem_n = 0, b_add_n = 0;
 
+    /* 1. Recompute column sky light */
     uint8_t sky = 15;
     for (int cy = CHUNK_H - 1; cy >= 0; cy--) {
         int idx = chunk_idx(lx, cy, lz);
@@ -195,50 +212,18 @@ void lighting_update_at(World *w, int32_t x, int32_t y, int32_t z) {
         uint8_t old_sky = light_get_sky(old_packed);
         uint8_t old_blk = light_get_block(old_packed);
 
-        if (sky < old_sky && s_rem_n < 512) {
+        if (sky < old_sky && s_rem_n < UPD_Q_CAP) {
             sky_rem[s_rem_n++] = (LightNode){x, cy, z, old_sky};
             col_c->light[idx] = light_pack(sky, old_blk);
-            mark_light_dirty(col_c, cy);
-        } else if (sky > old_sky && s_add_n < 1024) {
+            mark_light_dirty(w, col_c, x, cy, z);
+        } else if (sky > old_sky && s_add_n < UPD_Q_CAP) {
             col_c->light[idx] = light_pack(sky, old_blk);
             sky_add[s_add_n++] = (LightNode){x, cy, z, sky};
-            mark_light_dirty(col_c, cy);
+            mark_light_dirty(w, col_c, x, cy, z);
         }
     }
 
-    {
-        int idx = chunk_idx(lx, y, lz);
-        uint8_t blk_id = col_c->blocks[idx];
-        uint8_t emit = g_emit_lut[blk_id];
-        uint8_t old_packed = col_c->light[idx];
-        uint8_t cur_sky = light_get_sky(old_packed);
-        uint8_t old_blk = light_get_block(old_packed);
-
-        if (emit > old_blk) {
-            col_c->light[idx] = light_pack(cur_sky, emit);
-            if (b_add_n < 1024) blk_add[b_add_n++] = (LightNode){x, y, z, emit};
-            mark_light_dirty(col_c, y);
-        } else if (old_blk > emit) {
-            if (b_rem_n < 512) blk_rem[b_rem_n++] = (LightNode){x, y, z, old_blk};
-            col_c->light[idx] = light_pack(cur_sky, emit);
-            if (emit > 0 && b_add_n < 1024) blk_add[b_add_n++] = (LightNode){x, y, z, emit};
-            mark_light_dirty(col_c, y);
-        }
-
-        if (g_op_lut[blk_id] < 15) {
-            for (int d = 0; d < 6; d++) {
-                Chunk *nc = NULL;
-                int nidx = 0;
-                uint8_t np = get_light_cell(w, x + DIRS[d][0], y + DIRS[d][1], z + DIRS[d][2], &nc, &nidx);
-                if (!nc) continue;
-                if (light_get_sky(np) > 1 && s_add_n < 1024)
-                    sky_add[s_add_n++] = (LightNode){x + DIRS[d][0], y + DIRS[d][1], z + DIRS[d][2], light_get_sky(np)};
-                if (light_get_block(np) > 1 && b_add_n < 1024)
-                    blk_add[b_add_n++] = (LightNode){x + DIRS[d][0], y + DIRS[d][1], z + DIRS[d][2], light_get_block(np)};
-            }
-        }
-    }
-
+    /* 2. Sky light removal BFS (cross-chunk) */
     for (int i = 0; i < s_rem_n; i++) {
         LightNode n = sky_rem[i];
         for (int d = 0; d < 6; d++) {
@@ -249,14 +234,28 @@ void lighting_update_at(World *w, int32_t x, int32_t y, int32_t z) {
             uint8_t nsky = light_get_sky(np);
             if (nsky != 0 && nsky < n.val) {
                 nc->light[nidx] = light_pack(0, light_get_block(np));
-                mark_light_dirty(nc, ny);
-                if (s_rem_n < 512) sky_rem[s_rem_n++] = (LightNode){nx, ny, nz, nsky};
-            } else if (nsky >= n.val && s_add_n < 1024) {
+                mark_light_dirty(w, nc, nx, ny, nz);
+                if (s_rem_n < UPD_Q_CAP) sky_rem[s_rem_n++] = (LightNode){nx, ny, nz, nsky};
+            } else if (nsky >= n.val && s_add_n < UPD_Q_CAP) {
                 sky_add[s_add_n++] = (LightNode){nx, ny, nz, nsky};
             }
         }
     }
 
+    /* Seed sky propagation from neighbors if cell is now transparent */
+    uint8_t center_blk_id = col_c->blocks[chunk_idx(lx, y, lz)];
+    if (g_op_lut[center_blk_id] < 15) {
+        for (int d = 0; d < 6; d++) {
+            int32_t nx = x + DIRS[d][0], ny = y + DIRS[d][1], nz = z + DIRS[d][2];
+            Chunk *nc = NULL; int nidx = 0;
+            uint8_t np = get_light_cell(w, nx, ny, nz, &nc, &nidx);
+            if (nc && light_get_sky(np) > 1 && s_add_n < UPD_Q_CAP) {
+                sky_add[s_add_n++] = (LightNode){nx, ny, nz, light_get_sky(np)};
+            }
+        }
+    }
+
+    /* 3. Sky light propagation BFS */
     for (int i = 0; i < s_add_n; i++) {
         LightNode n = sky_add[i];
         if (n.val <= 1) continue;
@@ -271,46 +270,84 @@ void lighting_update_at(World *w, int32_t x, int32_t y, int32_t z) {
             uint8_t new_sky = (n.val > atten) ? (uint8_t)(n.val - atten) : 0;
             if (new_sky > light_get_sky(np)) {
                 nc->light[nidx] = light_pack(new_sky, light_get_block(np));
-                mark_light_dirty(nc, ny);
-                if (new_sky > 1 && s_add_n < 1024) sky_add[s_add_n++] = (LightNode){nx, ny, nz, new_sky};
+                mark_light_dirty(w, nc, nx, ny, nz);
+                if (new_sky > 1 && s_add_n < UPD_Q_CAP) sky_add[s_add_n++] = (LightNode){nx, ny, nz, new_sky};
             }
         }
     }
 
-    for (int i = 0; i < b_rem_n; i++) {
-        LightNode n = blk_rem[i];
-        for (int d = 0; d < 6; d++) {
-            int32_t nx = n.x + DIRS[d][0], ny = n.y + DIRS[d][1], nz = n.z + DIRS[d][2];
-            Chunk *nc = NULL; int nidx = 0;
-            uint8_t np = get_light_cell(w, nx, ny, nz, &nc, &nidx);
-            if (!nc) continue;
-            uint8_t nblk = light_get_block(np);
-            if (nblk != 0 && nblk < n.val) {
-                nc->light[nidx] = light_pack(light_get_sky(np), 0);
-                mark_light_dirty(nc, ny);
-                if (b_rem_n < 512) blk_rem[b_rem_n++] = (LightNode){nx, ny, nz, nblk};
-            } else if (nblk >= n.val && b_add_n < 1024) {
-                blk_add[b_add_n++] = (LightNode){nx, ny, nz, nblk};
+    /* 4. Block light removal & re-propagation (two-phase cross-chunk BFS) */
+    {
+        int idx = chunk_idx(lx, y, lz);
+        uint8_t new_emit = g_emit_lut[center_blk_id];
+        uint8_t old_packed = col_c->light[idx];
+        uint8_t cur_sky = light_get_sky(old_packed);
+        uint8_t old_blk = light_get_block(old_packed);
+
+        if (new_emit < old_blk) {
+            /* Light decreased (e.g. torch broken or opaque block placed): clear and run removal BFS FIRST */
+            if (b_rem_n < UPD_Q_CAP) blk_rem[b_rem_n++] = (LightNode){x, y, z, old_blk};
+            col_c->light[idx] = light_pack(cur_sky, 0);
+            mark_light_dirty(w, col_c, x, y, z);
+        } else if (new_emit > old_blk) {
+            col_c->light[idx] = light_pack(cur_sky, new_emit);
+            if (b_add_n < UPD_Q_CAP) blk_add[b_add_n++] = (LightNode){x, y, z, new_emit};
+            mark_light_dirty(w, col_c, x, y, z);
+        }
+
+        /* Phase A: Full cross-chunk block-light removal BFS */
+        for (int i = 0; i < b_rem_n; i++) {
+            LightNode n = blk_rem[i];
+            for (int d = 0; d < 6; d++) {
+                int32_t nx = n.x + DIRS[d][0], ny = n.y + DIRS[d][1], nz = n.z + DIRS[d][2];
+                Chunk *nc = NULL; int nidx = 0;
+                uint8_t np = get_light_cell(w, nx, ny, nz, &nc, &nidx);
+                if (!nc) continue;
+                uint8_t nblk = light_get_block(np);
+                if (nblk != 0 && nblk < n.val) {
+                    nc->light[nidx] = light_pack(light_get_sky(np), 0);
+                    mark_light_dirty(w, nc, nx, ny, nz);
+                    if (b_rem_n < UPD_Q_CAP) blk_rem[b_rem_n++] = (LightNode){nx, ny, nz, nblk};
+                } else if (nblk >= n.val && b_add_n < UPD_Q_CAP) {
+                    blk_add[b_add_n++] = (LightNode){nx, ny, nz, nblk};
+                }
             }
         }
-    }
 
-    for (int i = 0; i < b_add_n; i++) {
-        LightNode n = blk_add[i];
-        if (n.val <= 1) continue;
-        for (int d = 0; d < 6; d++) {
-            int32_t nx = n.x + DIRS[d][0], ny = n.y + DIRS[d][1], nz = n.z + DIRS[d][2];
-            Chunk *nc = NULL; int nidx = 0;
-            uint8_t np = get_light_cell(w, nx, ny, nz, &nc, &nidx);
-            if (!nc) continue;
-            uint8_t op = g_op_lut[nc->blocks[nidx]];
-            if (op >= 15) continue;
-            uint8_t atten = (op > 0) ? op : 1;
-            uint8_t new_blk = (n.val > atten) ? (uint8_t)(n.val - atten) : 0;
-            if (new_blk > light_get_block(np)) {
-                nc->light[nidx] = light_pack(light_get_sky(np), new_blk);
-                mark_light_dirty(nc, ny);
-                if (new_blk > 1 && b_add_n < 1024) blk_add[b_add_n++] = (LightNode){nx, ny, nz, new_blk};
+        /* Re-seed center if it emits light after removal, or from surviving neighbor light */
+        if (new_emit > 0 && new_emit < old_blk) {
+            col_c->light[idx] = light_pack(light_get_sky(col_c->light[idx]), new_emit);
+            if (b_add_n < UPD_Q_CAP) blk_add[b_add_n++] = (LightNode){x, y, z, new_emit};
+        }
+        if (g_op_lut[center_blk_id] < 15) {
+            for (int d = 0; d < 6; d++) {
+                int32_t nx = x + DIRS[d][0], ny = y + DIRS[d][1], nz = z + DIRS[d][2];
+                Chunk *nc = NULL; int nidx = 0;
+                uint8_t np = get_light_cell(w, nx, ny, nz, &nc, &nidx);
+                if (nc && light_get_block(np) > 1 && b_add_n < UPD_Q_CAP) {
+                    blk_add[b_add_n++] = (LightNode){nx, ny, nz, light_get_block(np)};
+                }
+            }
+        }
+
+        /* Phase B: Full 6-way block-light propagation BFS */
+        for (int i = 0; i < b_add_n; i++) {
+            LightNode n = blk_add[i];
+            if (n.val <= 1) continue;
+            for (int d = 0; d < 6; d++) {
+                int32_t nx = n.x + DIRS[d][0], ny = n.y + DIRS[d][1], nz = n.z + DIRS[d][2];
+                Chunk *nc = NULL; int nidx = 0;
+                uint8_t np = get_light_cell(w, nx, ny, nz, &nc, &nidx);
+                if (!nc) continue;
+                uint8_t op = g_op_lut[nc->blocks[nidx]];
+                if (op >= 15) continue;
+                uint8_t atten = (op > 0) ? op : 1;
+                uint8_t new_blk = (n.val > atten) ? (uint8_t)(n.val - atten) : 0;
+                if (new_blk > light_get_block(np)) {
+                    nc->light[nidx] = light_pack(light_get_sky(np), new_blk);
+                    mark_light_dirty(w, nc, nx, ny, nz);
+                    if (new_blk > 1 && b_add_n < UPD_Q_CAP) blk_add[b_add_n++] = (LightNode){nx, ny, nz, new_blk};
+                }
             }
         }
     }

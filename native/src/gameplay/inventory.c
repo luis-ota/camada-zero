@@ -123,6 +123,29 @@ void inventory_damage_held_tool(Inventory *inv) {
 void dropped_items_spawn(GameState *gs, float x, float y, float z, ItemStack stack) {
     if (!gs || stack.id == ITEM_NONE || stack.count == 0) return;
 
+    const ItemDef *def = item_get_def(stack.id);
+    uint8_t max_stack = def->max_stack > 0 ? def->max_stack : 64;
+
+    /* Try merging with a nearby stackable dropped item first */
+    if (max_stack > 1) {
+        for (int i = 0; i < MAX_DROPPED_ITEMS; i++) {
+            DroppedItem *existing = &gs->dropped_items[i];
+            if (!existing->active || existing->stack.id != stack.id) continue;
+            if (existing->stack.count >= max_stack) continue;
+            float dx = existing->x - x;
+            float dy = existing->y - y;
+            float dz = existing->z - z;
+            if (dx * dx + dy * dy + dz * dz < 2.25f) {
+                uint8_t space = (uint8_t)(max_stack - existing->stack.count);
+                uint8_t add = stack.count < space ? stack.count : space;
+                existing->stack.count += add;
+                existing->age = 0.0f;
+                stack.count -= add;
+                if (stack.count == 0) return;
+            }
+        }
+    }
+
     int slot = -1;
     float oldest_age = -1.0f;
     int oldest_idx = 0;
@@ -166,6 +189,14 @@ void dropped_items_update(GameState *gs, float dt) {
     for (int i = 0; i < MAX_DROPPED_ITEMS; i++) {
         DroppedItem *d = &gs->dropped_items[i];
         if (!d->active) continue;
+
+        /* Keep dropped items suspended if their chunk is unloaded (e.g. far death spot) */
+        int32_t cx = cz_div_floor(cz_floori(d->x), CHUNK_W);
+        int32_t cz = cz_div_floor(cz_floori(d->z), CHUNK_D);
+        Chunk *c = world_get_chunk(gs->world, cx, cz);
+        if (!c || !c->loaded || !c->generated) {
+            continue;
+        }
 
         d->age += dt;
         if (d->age >= 300.0f) {
