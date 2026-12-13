@@ -133,15 +133,21 @@ void player_respawn(struct GameState *gs);
 
 /* Raycast & block interaction (gameplay/raycast.c) */
 RaycastHit raycast_world(const World *w, Vec3 origin, Vec3 dir, float max_dist);
+RaycastHit raycast_solid(const World *w, Vec3 origin, Vec3 dir, float reach);
 void gameplay_update_interaction(struct GameState *gs, float dt);
 
 /* Inventory & dropped items (gameplay/inventory.c) */
 void inventory_init_starter(Inventory *inv, GameMode mode);
+/* Add/remove are all-or-nothing, including multi-slot operations. */
 bool inventory_add_item(Inventory *inv, ItemId id, uint8_t count, uint16_t durability);
 bool inventory_remove_item(Inventory *inv, ItemId id, uint8_t count);
 int inventory_count_item(const Inventory *inv, ItemId id);
 ItemStack *inventory_get_held(Inventory *inv);
 void inventory_damage_held_tool(Inventory *inv);
+/* Menu indices: chest slots or furnace input/fuel/output, then inventory.
+ * Quick move transfers to the opposite side, leaving overflow at the source. */
+bool container_move(BlockEntity *be, Inventory *inv, int from, int to);
+bool container_quick_move(BlockEntity *be, Inventory *inv, int from);
 void dropped_items_spawn(struct GameState *gs, float x, float y, float z, ItemStack stack);
 void dropped_items_update(struct GameState *gs, float dt);
 
@@ -154,6 +160,7 @@ bool crafting_execute(Inventory *inv, const CraftingRecipe *r, bool at_table);
 
 /* World dynamics: furnace, chest, bed, TNT, farming, buckets (gameplay/dynamics.c) */
 void dynamics_update(struct GameState *gs, float dt);
+void furnaces_update(struct GameState *gs, float dt);
 void dynamics_ignite_tnt(struct GameState *gs, int32_t x, int32_t y, int32_t z, float fuse_sec);
 void dynamics_explode(struct GameState *gs, float x, float y, float z, float radius);
 bool dynamics_try_interact_block(struct GameState *gs, int32_t x, int32_t y, int32_t z);

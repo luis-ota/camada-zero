@@ -33,6 +33,7 @@ typedef struct GameState {
     float fps_accum;
     int fps_frames;
     float autosave_timer;
+    float furnace_accum, crop_accum;
     float total_time;
 
     /* Autodemo state */
@@ -48,7 +49,7 @@ typedef struct GameState {
 /* Core world start/load/save hooks implemented in main.c */
 void game_start_new_world(GameState *gs, uint32_t seed, GameMode mode, Difficulty diff);
 bool game_load_existing_world(GameState *gs);
-void game_save_world(GameState *gs);
+bool game_save_world(GameState *gs);
 void game_return_to_title(GameState *gs, bool save_first);
 
 #endif /* CZ_CORE_GAME_H */

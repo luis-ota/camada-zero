@@ -9,10 +9,7 @@
 static SDL_GameController *g_controller = NULL;
 static SDL_Joystick *g_joystick = NULL;
 static SDL_JoystickID g_joy_id = -1;
-static bool g_is_r36s_pad = false;
-
-static bool g_raw_down[ACT_COUNT];
-static bool g_kbd_down[ACT_COUNT];
+static uint8_t g_kbd_down[ACT_COUNT]; /* One bit per keyboard alias. */
 static bool g_joy_btn_down[ACT_COUNT];
 static bool g_joy_hat_down[4]; /* up, down, left, right */
 static bool g_mouse_btn_down[2]; /* 0=LMB(R1), 1=RMB(L1) */
@@ -72,7 +69,6 @@ static void open_first_controller(InputState *in) {
             g_joystick = SDL_JoystickOpen(i);
             if (g_joystick) {
                 g_controller = NULL;
-                g_is_r36s_pad = true;
                 g_joy_id = SDL_JoystickInstanceID(g_joystick);
                 const char *name = SDL_JoystickName(g_joystick);
                 snprintf(in->controller_name, sizeof(in->controller_name), "%s (R36S)",
@@ -92,7 +88,6 @@ static void open_first_controller(InputState *in) {
             g_controller = SDL_GameControllerOpen(i);
             if (g_controller) {
                 g_joystick = SDL_GameControllerGetJoystick(g_controller);
-                g_is_r36s_pad = false;
                 g_joy_id = SDL_JoystickInstanceID(g_joystick);
                 const char *name = SDL_GameControllerName(g_controller);
                 snprintf(in->controller_name, sizeof(in->controller_name), "%s",
@@ -111,7 +106,6 @@ static void open_first_controller(InputState *in) {
         g_joystick = SDL_JoystickOpen(i);
         if (g_joystick) {
             g_controller = NULL;
-            g_is_r36s_pad = false;
             g_joy_id = SDL_JoystickInstanceID(g_joystick);
             const char *name = SDL_JoystickName(g_joystick);
             snprintf(in->controller_name, sizeof(in->controller_name), "%s",
@@ -139,7 +133,8 @@ static void close_controller(InputState *in) {
         g_joystick = NULL;
     }
     g_joy_id = -1;
-    g_is_r36s_pad = false;
+    memset(g_joy_btn_down, 0, sizeof(g_joy_btn_down));
+    memset(g_joy_hat_down, 0, sizeof(g_joy_hat_down));
     if (in) {
         in->using_gamepad = false;
         snprintf(in->controller_name, sizeof(in->controller_name), "Keyboard + Mouse");
@@ -174,16 +169,12 @@ static int map_gc_button(uint8_t btn) {
  *   8=UP, 9=DOWN, 10=LEFT, 11=RIGHT,
  *   12=SELECT, 13=START, 14=L3, 15=R3
  */
-static int map_raw_joy_button(uint8_t btn, bool has_gc) {
+static int map_raw_joy_button(uint8_t btn) {
     switch (btn) {
         case 12: return ACT_SELECT;
         case 13: return ACT_START;
         case 14: return ACT_L3;
         case 15: return ACT_R3;
-        default: break;
-    }
-    if (has_gc) return -1;
-    switch (btn) {
         case 0:  return ACT_B;
         case 1:  return ACT_A;
         case 2:  return ACT_X;
@@ -211,7 +202,7 @@ static const char *action_short_name(int act) {
 
 void input_init(InputState *in) {
     memset(in, 0, sizeof(*in));
-    memset(g_raw_down, 0, sizeof(g_raw_down));
+    close_controller(NULL);
     memset(g_kbd_down, 0, sizeof(g_kbd_down));
     memset(g_joy_btn_down, 0, sizeof(g_joy_btn_down));
     memset(g_joy_hat_down, 0, sizeof(g_joy_hat_down));
@@ -221,7 +212,11 @@ void input_init(InputState *in) {
     g_wheel_dir = 0;
 
     if ((SDL_WasInit(SDL_INIT_GAMECONTROLLER) & SDL_INIT_GAMECONTROLLER) == 0) {
-        SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER | SDL_INIT_JOYSTICK);
+        if (SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER | SDL_INIT_JOYSTICK) != 0) {
+            fprintf(stderr, "Controller input unavailable: %s\n", SDL_GetError());
+            close_controller(in);
+            return;
+        }
     }
     SDL_GameControllerEventState(SDL_ENABLE);
     SDL_JoystickEventState(SDL_ENABLE);
@@ -232,11 +227,51 @@ void input_shutdown(void) {
     close_controller(NULL);
 }
 
+/* Preserve transitions even when a complete tap arrives between two frames. */
+static void update_action(InputState *in, int act, bool trigger) {
+    bool down = g_kbd_down[act] || g_joy_btn_down[act] || trigger;
+    if (act >= ACT_UP && act <= ACT_RIGHT) down |= g_joy_hat_down[act - ACT_UP];
+    if (act == ACT_R1) down |= g_mouse_btn_down[0];
+    if (act == ACT_L1) down |= g_mouse_btn_down[1];
+    if (act == ACT_LEFT) down |= g_wheel_dir < 0;
+    if (act == ACT_RIGHT) down |= g_wheel_dir > 0;
+    if (down != in->down[act]) {
+        if (down) in->pressed[act] = true;
+        else in->released[act] = true;
+        in->down[act] = down;
+    }
+}
+
+static void key_action(InputState *in, SDL_Keycode key, bool down) {
+    static const SDL_Keycode bindings[ACT_COUNT][3] = {
+        [ACT_A] = { SDLK_SPACE, SDLK_RETURN },
+        [ACT_B] = { SDLK_LSHIFT, SDLK_RSHIFT, SDLK_BACKSPACE },
+        [ACT_X] = { SDLK_e, SDLK_q }, [ACT_Y] = { SDLK_r },
+        [ACT_R1] = { SDLK_x }, [ACT_L1] = { SDLK_c, SDLK_v },
+        [ACT_L2] = { SDLK_LCTRL, SDLK_RCTRL }, [ACT_R2] = { SDLK_z },
+        [ACT_UP] = { SDLK_UP }, [ACT_DOWN] = { SDLK_DOWN },
+        [ACT_LEFT] = { SDLK_LEFT, SDLK_LEFTBRACKET },
+        [ACT_RIGHT] = { SDLK_RIGHT, SDLK_RIGHTBRACKET },
+        [ACT_START] = { SDLK_ESCAPE }, [ACT_SELECT] = { SDLK_F3, SDLK_TAB },
+        [ACT_L3] = { SDLK_F5 }, [ACT_R3] = { SDLK_F6 }
+    };
+    for (int act = 0; act < ACT_COUNT; act++) {
+        for (int i = 0; i < 3 && bindings[act][i]; i++) {
+            if (bindings[act][i] != key) continue;
+            uint8_t bit = (uint8_t)(1u << i);
+            if (down) g_kbd_down[act] |= bit;
+            else g_kbd_down[act] &= (uint8_t)~bit;
+            update_action(in, act, false);
+            return;
+        }
+    }
+}
+
 void input_poll(InputState *in, bool *out_quit) {
     if (out_quit) *out_quit = false;
 
-    bool prev_down[ACT_COUNT];
-    memcpy(prev_down, in->down, sizeof(prev_down));
+    memset(in->pressed, 0, sizeof(in->pressed));
+    memset(in->released, 0, sizeof(in->released));
 
     g_mouse_rx = 0.0f;
     g_mouse_ry = 0.0f;
@@ -247,6 +282,14 @@ void input_poll(InputState *in, bool *out_quit) {
         switch (ev.type) {
             case SDL_QUIT:
                 if (out_quit) *out_quit = true;
+                break;
+
+            case SDL_WINDOWEVENT:
+                if (ev.window.event == SDL_WINDOWEVENT_FOCUS_LOST) {
+                    memset(g_kbd_down, 0, sizeof(g_kbd_down));
+                    memset(g_mouse_btn_down, 0, sizeof(g_mouse_btn_down));
+                    g_mouse_rx = g_mouse_ry = 0.0f;
+                }
                 break;
 
             case SDL_CONTROLLERDEVICEADDED:
@@ -279,11 +322,12 @@ void input_poll(InputState *in, bool *out_quit) {
 
             case SDL_CONTROLLERBUTTONDOWN:
             case SDL_CONTROLLERBUTTONUP: {
-                if (g_is_r36s_pad) break;
+                if (!g_controller || ev.cbutton.which != g_joy_id) break;
                 bool is_down = (ev.type == SDL_CONTROLLERBUTTONDOWN);
                 int act = map_gc_button(ev.cbutton.button);
                 if (act >= 0 && act < ACT_COUNT) {
-                    g_raw_down[act] = is_down;
+                    g_joy_btn_down[act] = is_down;
+                    update_action(in, act, false);
                     if (is_down) {
                         char buf[48];
                         snprintf(buf, sizeof(buf), "GC btn %d -> %s", ev.cbutton.button, action_short_name(act));
@@ -296,10 +340,13 @@ void input_poll(InputState *in, bool *out_quit) {
 
             case SDL_JOYBUTTONDOWN:
             case SDL_JOYBUTTONUP: {
+                /* Allow synthetic device zero for the headless input harness. */
+                if (g_controller || ev.jbutton.which != (g_joystick ? g_joy_id : 0)) break;
                 bool is_down = (ev.type == SDL_JOYBUTTONDOWN);
-                int act = map_raw_joy_button(ev.jbutton.button, g_controller != NULL);
+                int act = map_raw_joy_button(ev.jbutton.button);
                 if (act >= 0 && act < ACT_COUNT) {
                     g_joy_btn_down[act] = is_down;
+                    update_action(in, act, false);
                     if (is_down) {
                         char buf[48];
                         snprintf(buf, sizeof(buf), "JOY btn %d -> %s", ev.jbutton.button, action_short_name(act));
@@ -311,11 +358,13 @@ void input_poll(InputState *in, bool *out_quit) {
             }
 
             case SDL_JOYHATMOTION: {
+                if (g_controller || ev.jhat.which != (g_joystick ? g_joy_id : 0) || ev.jhat.hat != 0) break;
                 uint8_t val = ev.jhat.value;
                 g_joy_hat_down[0] = (val & SDL_HAT_UP) != 0;
                 g_joy_hat_down[1] = (val & SDL_HAT_DOWN) != 0;
                 g_joy_hat_down[2] = (val & SDL_HAT_LEFT) != 0;
                 g_joy_hat_down[3] = (val & SDL_HAT_RIGHT) != 0;
+                for (int act = ACT_UP; act <= ACT_RIGHT; act++) update_action(in, act, false);
                 in->using_gamepad = true;
                 break;
             }
@@ -333,8 +382,10 @@ void input_poll(InputState *in, bool *out_quit) {
                 bool is_down = (ev.type == SDL_MOUSEBUTTONDOWN);
                 if (ev.button.button == SDL_BUTTON_LEFT) {
                     g_mouse_btn_down[0] = is_down;
+                    update_action(in, ACT_R1, false);
                 } else if (ev.button.button == SDL_BUTTON_RIGHT) {
                     g_mouse_btn_down[1] = is_down;
+                    update_action(in, ACT_L1, false);
                 }
                 break;
             }
@@ -342,38 +393,14 @@ void input_poll(InputState *in, bool *out_quit) {
             case SDL_MOUSEWHEEL: {
                 if (ev.wheel.y > 0) g_wheel_dir = -1;
                 else if (ev.wheel.y < 0) g_wheel_dir = 1;
+                if (ev.wheel.y) in->pressed[g_wheel_dir < 0 ? ACT_LEFT : ACT_RIGHT] = true;
                 break;
             }
 
             case SDL_KEYDOWN:
             case SDL_KEYUP: {
                 bool is_down = (ev.type == SDL_KEYDOWN);
-                switch (ev.key.keysym.sym) {
-                    case SDLK_SPACE:
-                    case SDLK_RETURN:    g_kbd_down[ACT_A] = is_down; break;
-                    case SDLK_LSHIFT:
-                    case SDLK_RSHIFT:
-                    case SDLK_BACKSPACE: g_kbd_down[ACT_B] = is_down; break;
-                    case SDLK_e:
-                    case SDLK_q:         g_kbd_down[ACT_X] = is_down; break;
-                    case SDLK_r:         g_kbd_down[ACT_Y] = is_down; break;
-                    case SDLK_x:         g_kbd_down[ACT_R1] = is_down; break;
-                    case SDLK_c:
-                    case SDLK_v:         g_kbd_down[ACT_L1] = is_down; break;
-                    case SDLK_LCTRL:
-                    case SDLK_RCTRL:     g_kbd_down[ACT_L2] = is_down; break;
-                    case SDLK_UP:        g_kbd_down[ACT_UP] = is_down; break;
-                    case SDLK_DOWN:      g_kbd_down[ACT_DOWN] = is_down; break;
-                    case SDLK_LEFT:
-                    case SDLK_LEFTBRACKET:  g_kbd_down[ACT_LEFT] = is_down; break;
-                    case SDLK_RIGHT:
-                    case SDLK_RIGHTBRACKET: g_kbd_down[ACT_RIGHT] = is_down; break;
-                    case SDLK_ESCAPE:    g_kbd_down[ACT_START] = is_down; break;
-                    case SDLK_F3:
-                    case SDLK_TAB:       g_kbd_down[ACT_SELECT] = is_down; break;
-                    case SDLK_F5:        g_kbd_down[ACT_L3] = is_down; break;
-                    default: break;
-                }
+                if (!ev.key.repeat) key_action(in, ev.key.keysym.sym, is_down);
                 if (is_down && !ev.key.repeat) {
                     char buf[48];
                     snprintf(buf, sizeof(buf), "KEY %s", SDL_GetKeyName(ev.key.keysym.sym));
@@ -391,7 +418,7 @@ void input_poll(InputState *in, bool *out_quit) {
     float lx = 0.0f, ly = 0.0f, rx = 0.0f, ry = 0.0f;
     bool trig_l2 = false, trig_r2 = false;
 
-    if (g_controller && !g_is_r36s_pad) {
+    if (g_controller) {
         lx = (float)SDL_GameControllerGetAxis(g_controller, SDL_CONTROLLER_AXIS_LEFTX) / 32767.0f;
         ly = (float)SDL_GameControllerGetAxis(g_controller, SDL_CONTROLLER_AXIS_LEFTY) / 32767.0f;
         rx = (float)SDL_GameControllerGetAxis(g_controller, SDL_CONTROLLER_AXIS_RIGHTX) / 32767.0f;
@@ -440,18 +467,6 @@ void input_poll(InputState *in, bool *out_quit) {
     in->ry = cz_clampf(ry, -1.5f, 1.5f);
 
     for (int i = 0; i < ACT_COUNT; i++) {
-        bool d = g_raw_down[i] || g_kbd_down[i] || g_joy_btn_down[i];
-        if (i == ACT_L2 && trig_l2) d = true;
-        if (i == ACT_R2 && trig_r2) d = true;
-        if (i == ACT_R1 && g_mouse_btn_down[0]) d = true;
-        if (i == ACT_L1 && g_mouse_btn_down[1]) d = true;
-        if (i == ACT_UP && g_joy_hat_down[0]) d = true;
-        if (i == ACT_DOWN && g_joy_hat_down[1]) d = true;
-        if (i == ACT_LEFT && (g_joy_hat_down[2] || g_wheel_dir < 0)) d = true;
-        if (i == ACT_RIGHT && (g_joy_hat_down[3] || g_wheel_dir > 0)) d = true;
-
-        in->down[i] = d;
-        in->pressed[i] = d && !prev_down[i];
-        in->released[i] = !d && prev_down[i];
+        update_action(in, i, (i == ACT_L2 && trig_l2) || (i == ACT_R2 && trig_r2));
     }
 }

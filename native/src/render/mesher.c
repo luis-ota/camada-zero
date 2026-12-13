@@ -1,5 +1,4 @@
-#include "core/render_api.h"
-#include <GLES2/gl2.h>
+#include "mesh.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -7,19 +6,8 @@
 #define MAX_QUADS_PER_PASS 16383
 #define MAX_VERTS_PER_PASS (MAX_QUADS_PER_PASS * 4)
 
-typedef struct {
-    GLuint opaque_vbo;
-    GLuint trans_vbo;
-    uint16_t opaque_quads;
-    uint16_t trans_quads;
-    bool built;
-} SectionMesh;
-
-typedef struct {
-    SectionMesh sections[CHUNK_SECTIONS];
-} RenderChunkData;
-
 static ChunkVertex s_opaque_verts[MAX_VERTS_PER_PASS];
+static ChunkVertex s_cutout_verts[MAX_VERTS_PER_PASS];
 static ChunkVertex s_trans_verts[MAX_VERTS_PER_PASS];
 static GLuint s_quad_ibo = 0;
 
@@ -59,8 +47,7 @@ void mesher_free_chunk_data(Chunk *c) {
     if (!c || !c->render_data) return;
     RenderChunkData *rcd = (RenderChunkData *)c->render_data;
     for (int s = 0; s < CHUNK_SECTIONS; s++) {
-        if (rcd->sections[s].opaque_vbo) glDeleteBuffers(1, &rcd->sections[s].opaque_vbo);
-        if (rcd->sections[s].trans_vbo) glDeleteBuffers(1, &rcd->sections[s].trans_vbo);
+        glDeleteBuffers(MESH_PASSES, rcd->sections[s].vbo);
     }
     free(rcd);
     c->render_data = NULL;
@@ -69,7 +56,7 @@ void mesher_free_chunk_data(Chunk *c) {
 /* Cached 3x3 chunk neighborhood for zero-overhead boundary lookups */
 typedef struct {
     const Chunk *grid[3][3];
-    bool opaque_lut[BLOCK_COUNT];
+    bool opaque_lut[UINT8_MAX + 1];
 } MeshNeighborhood;
 
 static void init_neighborhood(MeshNeighborhood *nb, const World *w, const Chunk *c) {
@@ -222,6 +209,29 @@ static void emit_box(ChunkVertex *buf, int *vert_count, int max_verts,
     }
 }
 
+static void emit_door(int *count, int x, int y, int z, uint8_t meta,
+                      uint8_t sky, uint8_t block) {
+    const int16_t *b = door_bounds(meta);
+    int start = *count;
+    if (start + 24 > MAX_VERTS_PER_PASS) return;
+    emit_box(s_cutout_verts, count, MAX_VERTS_PER_PASS, x, y, z,
+             b[0], 0, b[1], b[2], 16, b[3], 22, 22, 22,
+             sky, block, 255, 255, 255, 255);
+
+    /* Only the broad faces carry the panel. Align the latch through the wood. */
+    bool along_z = b[3] - b[1] == 16;
+    int first = along_z ? 2 : 4;
+    bool reverse = (b[0] == 0 && b[1] == 0) != ((meta & 0x04) != 0);
+    for (int f = first; f < first + 2; f++) {
+        for (int i = 0; i < 4; i++) {
+            ChunkVertex *v = &s_cutout_verts[start + f * 4 + i];
+            v->tile = (meta & 0x08) ? 75 : 74;
+            int u = along_z ? v->z - z * 16 : v->x - x * 16;
+            v->u = (uint8_t)(reverse ? 16 - u : u);
+        }
+    }
+}
+
 static void emit_torch(ChunkVertex *opq_buf, int *opq_cnt,
                        ChunkVertex *trn_buf, int *trn_cnt,
                        int max_verts, int lx, int ly, int lz, uint8_t tile) {
@@ -268,13 +278,12 @@ static void emit_cross(ChunkVertex *buf, int *vert_count, int max_verts,
                        int lx, int ly, int lz, uint8_t tile,
                        uint8_t sky, uint8_t blk, uint8_t r, uint8_t g, uint8_t b) {
     int16_t bx = (int16_t)(lx * 16), by = (int16_t)(ly * 16), bz = (int16_t)(lz * 16);
-    static const int16_t diag[4][4][3] = {
+    /* Cutouts are two-sided; one quad per diagonal is sufficient. */
+    static const int16_t diag[2][4][3] = {
         {{2,0,2},   {14,0,14}, {14,16,14}, {2,16,2}},
-        {{14,0,14}, {2,0,2},   {2,16,2},   {14,16,14}},
-        {{2,0,14},  {14,0,2},  {14,16,2},  {2,16,14}},
-        {{14,0,2},  {2,0,14},  {2,16,14},  {14,16,2}}
+        {{2,0,14},  {14,0,2},  {14,16,2},  {2,16,14}}
     };
-    for (int d = 0; d < 4; d++) {
+    for (int d = 0; d < 2; d++) {
         ChunkVertex q[4];
         for (int i = 0; i < 4; i++) {
             q[i].x = (int16_t)(bx + diag[d][i][0]);
@@ -298,6 +307,7 @@ void mesher_build_section(const World *w, Chunk *c, int sec_y, bool ao_enabled) 
     SectionMesh *sm = &rcd->sections[sec_y];
 
     int opq_verts = 0;
+    int cut_verts = 0;
     int trn_verts = 0;
     int y_base = sec_y * SECTION_H;
 
@@ -308,17 +318,14 @@ void mesher_build_section(const World *w, Chunk *c, int sec_y, bool ao_enabled) 
         if (sec_ptr[i] != BLOCK_AIR) { all_air = false; break; }
     }
     if (all_air) {
-        if (sm->opaque_vbo) { glDeleteBuffers(1, &sm->opaque_vbo); sm->opaque_vbo = 0; }
-        if (sm->trans_vbo)  { glDeleteBuffers(1, &sm->trans_vbo);  sm->trans_vbo = 0; }
-        sm->opaque_quads = 0;
-        sm->trans_quads = 0;
+        glDeleteBuffers(MESH_PASSES, sm->vbo);
+        *sm = (SectionMesh){.built = true, .ao = ao_enabled};
         c->section_empty[sec_y] = 1;
-        sm->built = true;
         c->section_dirty[sec_y] = 0;
         return;
     }
 
-    MeshNeighborhood nb_cache;
+    MeshNeighborhood nb_cache = {0};
     init_neighborhood(&nb_cache, w, c);
 
     /* Direct 1x1 face meshing with cached 3x3 chunk lookup & AO diagonal flip
@@ -327,8 +334,18 @@ void mesher_build_section(const World *w, Chunk *c, int sec_y, bool ao_enabled) 
         int wy = y_base + ly;
         for (int lz = 0; lz < CHUNK_D; lz++) {
             for (int lx = 0; lx < CHUNK_W; lx++) {
-                BlockId id = (BlockId)c->blocks[chunk_idx(lx, wy, lz)];
+                int idx = chunk_idx(lx, wy, lz);
+                BlockId id = (BlockId)c->blocks[idx];
                 if (id == BLOCK_AIR) continue;
+
+                /* Skip buried terrain before touching definitions, biome or light. */
+                const bool *opaque = nb_cache.opaque_lut;
+                const uint8_t *cell = c->blocks + idx;
+                if (opaque[id] && lx > 0 && lx < CHUNK_W - 1 &&
+                    lz > 0 && lz < CHUNK_D - 1 && wy > 0 && wy < CHUNK_H - 1 &&
+                    opaque[cell[-1]] && opaque[cell[1]] &&
+                    opaque[cell[-CHUNK_W]] && opaque[cell[CHUNK_W]] &&
+                    opaque[cell[-CHUNK_W * CHUNK_D]] && opaque[cell[CHUNK_W * CHUNK_D]]) continue;
 
                 const BlockDef *def = block_get_def(id);
                 uint8_t meta = c->meta[chunk_idx(lx, wy, lz)];
@@ -341,7 +358,7 @@ void mesher_build_section(const World *w, Chunk *c, int sec_y, bool ao_enabled) 
                 uint8_t self_blk = light_get_block(packed_self);
 
                 if (def->shape == RENDER_SHAPE_CROSS) {
-                    emit_cross(s_trans_verts, &trn_verts, MAX_VERTS_PER_PASS,
+                    emit_cross(s_cutout_verts, &cut_verts, MAX_VERTS_PER_PASS,
                                lx, ly, lz, def->tile_side, self_sky, self_blk, tr, tg, tb);
                     continue;
                 }
@@ -350,7 +367,18 @@ void mesher_build_section(const World *w, Chunk *c, int sec_y, bool ao_enabled) 
                                MAX_VERTS_PER_PASS, lx, ly, lz, def->tile_side);
                     continue;
                 }
-                if (def->shape == RENDER_SHAPE_SLAB || def->shape == RENDER_SHAPE_BED) {
+                if (def->shape == RENDER_SHAPE_BED) {
+                    emit_box(s_opaque_verts, &opq_verts, MAX_VERTS_PER_PASS,
+                             lx, ly, lz, 0, 0, 0, 16, 4, 16,
+                             def->tile_bottom, def->tile_side, def->tile_bottom,
+                             self_sky, self_blk, tr, tg, tb, 255);
+                    emit_box(s_opaque_verts, &opq_verts, MAX_VERTS_PER_PASS,
+                             lx, ly, lz, 0, 4, 0, 16, 8, 16,
+                             def->tile_top, 65, def->tile_bottom,
+                             self_sky, self_blk, tr, tg, tb, 255);
+                    continue;
+                }
+                if (def->shape == RENDER_SHAPE_SLAB) {
                     emit_box(s_opaque_verts, &opq_verts, MAX_VERTS_PER_PASS,
                              lx, ly, lz, 0, 0, 0, 16, 8, 16,
                              def->tile_top, def->tile_side, def->tile_bottom,
@@ -372,24 +400,22 @@ void mesher_build_section(const World *w, Chunk *c, int sec_y, bool ao_enabled) 
                     continue;
                 }
                 if (def->shape == RENDER_SHAPE_LADDER) {
-                    emit_box(s_trans_verts, &trn_verts, MAX_VERTS_PER_PASS,
+                    emit_box(s_cutout_verts, &cut_verts, MAX_VERTS_PER_PASS,
                              lx, ly, lz, 0, 0, 14, 16, 16, 16,
                              def->tile_side, def->tile_side, def->tile_side,
                              self_sky, self_blk, 255, 255, 255, 255);
                     continue;
                 }
                 if (def->shape == RENDER_SHAPE_DOOR) {
-                    emit_box(s_trans_verts, &trn_verts, MAX_VERTS_PER_PASS,
-                             lx, ly, lz, 0, 0, 0, 16, 16, 3,
-                             def->tile_side, def->tile_side, def->tile_side,
-                             self_sky, self_blk, 255, 255, 255, 255);
+                    emit_door(&cut_verts, lx, ly, lz, meta, self_sky, self_blk);
                     continue;
                 }
 
                 /* Standard CUBE or FLUID */
-                bool is_trans = def->transparent || def->fluid;
-                ChunkVertex *dst_buf = is_trans ? s_trans_verts : s_opaque_verts;
-                int *dst_count = is_trans ? &trn_verts : &opq_verts;
+                bool blend = id == BLOCK_WATER || id == BLOCK_GLASS || id == BLOCK_ICE;
+                bool cutout = def->transparent && !def->fluid;
+                ChunkVertex *dst_buf = blend ? s_trans_verts : cutout ? s_cutout_verts : s_opaque_verts;
+                int *dst_count = blend ? &trn_verts : cutout ? &cut_verts : &opq_verts;
                 uint8_t alpha = (id == BLOCK_WATER) ? 185 : (id == BLOCK_ICE) ? 195 : 255;
 
                 int16_t top_y = 16;
@@ -405,13 +431,7 @@ void mesher_build_section(const World *w, Chunk *c, int sec_y, bool ao_enabled) 
 
                     BlockId nb = sample_block_fast(&nb_cache, nx, ny, nz);
                     bool nb_opaque = nb_cache.opaque_lut[(nb < BLOCK_COUNT) ? nb : 0];
-                    if (def->fluid) {
-                        if (nb == id || nb_opaque) continue;
-                    } else if (id == BLOCK_GLASS || id == BLOCK_ICE) {
-                        if (nb == id || nb_opaque) continue;
-                    } else if (def->opaque) {
-                        if (nb_opaque) continue;
-                    }
+                    if (nb_opaque || (nb == id && (blend || def->fluid || cutout))) continue;
 
                     uint8_t nl = sample_light_fast(&nb_cache, nx, ny, nz);
                     uint8_t n_sky = light_get_sky(nl);
@@ -453,35 +473,25 @@ void mesher_build_section(const World *w, Chunk *c, int sec_y, bool ao_enabled) 
         }
     }
 
-    /* Enforce hard uint16_t IBO vertex bound */
-    if (opq_verts > MAX_VERTS_PER_PASS) opq_verts = MAX_VERTS_PER_PASS;
-    if (trn_verts > MAX_VERTS_PER_PASS) trn_verts = MAX_VERTS_PER_PASS;
-
-    sm->opaque_quads = (uint16_t)(opq_verts / 4);
-    sm->trans_quads = (uint16_t)(trn_verts / 4);
-    c->section_empty[sec_y] = (opq_verts == 0 && trn_verts == 0) ? 1 : 0;
-
-    if (opq_verts > 0) {
-        if (!sm->opaque_vbo) glGenBuffers(1, &sm->opaque_vbo);
-        glBindBuffer(GL_ARRAY_BUFFER, sm->opaque_vbo);
-        glBufferData(GL_ARRAY_BUFFER, opq_verts * (GLsizeiptr)sizeof(ChunkVertex),
-                     s_opaque_verts, GL_STATIC_DRAW);
-    } else if (sm->opaque_vbo) {
-        glDeleteBuffers(1, &sm->opaque_vbo);
-        sm->opaque_vbo = 0;
-    }
-
-    if (trn_verts > 0) {
-        if (!sm->trans_vbo) glGenBuffers(1, &sm->trans_vbo);
-        glBindBuffer(GL_ARRAY_BUFFER, sm->trans_vbo);
-        glBufferData(GL_ARRAY_BUFFER, trn_verts * (GLsizeiptr)sizeof(ChunkVertex),
-                     s_trans_verts, GL_STATIC_DRAW);
-    } else if (sm->trans_vbo) {
-        glDeleteBuffers(1, &sm->trans_vbo);
-        sm->trans_vbo = 0;
+    /* A buried section still contains blocks and must react to neighbor edits. */
+    c->section_empty[sec_y] = 0;
+    const int counts[MESH_PASSES] = {opq_verts, cut_verts, trn_verts};
+    const ChunkVertex *buffers[MESH_PASSES] = {s_opaque_verts, s_cutout_verts, s_trans_verts};
+    for (int pass = 0; pass < MESH_PASSES; pass++) {
+        sm->quads[pass] = (uint16_t)(counts[pass] / 4);
+        if (counts[pass]) {
+            if (!sm->vbo[pass]) glGenBuffers(1, &sm->vbo[pass]);
+            glBindBuffer(GL_ARRAY_BUFFER, sm->vbo[pass]);
+            glBufferData(GL_ARRAY_BUFFER, counts[pass] * (GLsizeiptr)sizeof(ChunkVertex),
+                         buffers[pass], GL_STATIC_DRAW);
+        } else if (sm->vbo[pass]) {
+            glDeleteBuffers(1, &sm->vbo[pass]);
+            sm->vbo[pass] = 0;
+        }
     }
 
     glBindBuffer(GL_ARRAY_BUFFER, 0);
     sm->built = true;
+    sm->ao = ao_enabled;
     c->section_dirty[sec_y] = 0;
 }

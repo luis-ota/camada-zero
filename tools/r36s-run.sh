@@ -18,31 +18,30 @@ if [ $# -gt 0 ] && [ "$1" = "--" ]; then
 fi
 
 HOST="${R36S_HOST:-r36s}"
-ARGS="$*"
+TOOLS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+printf -v REMOTE_ARGS ' %q' "$REMOTE_BIN" "$@"
 
 scp -q -o BatchMode=yes "$LOCAL_BIN" "$HOST:$REMOTE_BIN"
-ssh -o BatchMode=yes "$HOST" bash -s -- "$REMOTE_BIN" "$ARGS" <<'EOF'
+{
+cat <<'EOF'
 set -euo pipefail
 BIN="$1"
-ARGS="${2:-}"
 chmod +x "$BIN"
 
-sudo touch /tmp/r36s-console.lock
+WRAPPER=$(mktemp /tmp/cz-launch.XXXXXXXX)
 cleanup() {
+  rm -f -- "$WRAPPER"
   sudo rm -f /tmp/r36s-console.lock
   sudo systemctl start emulationstation || true
 }
 trap cleanup EXIT
-
+sudo touch /tmp/r36s-console.lock
 sudo systemctl stop emulationstation
-sleep 1.5
-sudo mkdir -p /run/user/1002 && sudo chown ark:ark /run/user/1002 && sudo chmod 700 /run/user/1002
-sudo chmod 666 /dev/tty0 /dev/tty1 /dev/input/event1 2>/dev/null || true
-
-set +e
-XDG_RUNTIME_DIR=/run/user/1002 SDL_AUDIODRIVER=alsa \
-  "$BIN" $ARGS
-RC=$?
-set -e
-exit $RC
+cat >"$WRAPPER" <<'GBM_SCRIPT'
 EOF
+cat "$TOOLS_DIR/r36s-gbm.sh"
+cat <<'EOF'
+GBM_SCRIPT
+XDG_RUNTIME_DIR="/run/user/$(id -u)" SDL_AUDIODRIVER=alsa bash "$WRAPPER" "$@"
+EOF
+} | ssh -o BatchMode=yes "$HOST" "bash -s --$REMOTE_ARGS"

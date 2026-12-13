@@ -37,11 +37,20 @@ Every texture, UI glyph, and sound effect is generated procedurally in C at runt
 | A | Jump / Swim up / Confirm |
 | B | Sprint / Back / Cancel |
 | R1 / R2 | Break block / Attack |
-| L1 / L2 | Place block / Use / Sneak (L2) |
-| X / Y | Previous / Next hotbar slot |
-| D-Pad | Hotbar / Menu navigation |
-| SELECT | Open Inventory / Crafting |
+| L1 | Use the targeted block or place the held item |
+| L2 | Sneak; hold while pressing L1 to place next to an interactive block |
+| X | Open inventory and crafting, or Creative catalog |
+| D-Pad Left / Right | Previous / next hotbar slot |
+| D-Pad Up / Down | Toggle HUD / toggle sneak |
+| SELECT | Toggle telemetry |
 | START | Pause menu |
+| SELECT + START | Save and quit |
+
+**Doors and beds:** Tap L1 on either door panel to open or close it. Step out of the doorway before closing. Use a bed with two clear blocks overhead to set your respawn point. At night this also advances the world to morning.
+
+**Storage:** In a chest or furnace, use A to select and move a stack or Y to quickly transfer it. A full destination leaves the remainder in place. Smelting continues while the furnace screen is open.
+
+**Saves:** The game keeps one Continue slot per save directory. Use `--save-dir PATH` for independent worlds. The game reads earlier player saves, preserves dropped items on reload, and stores settings in `settings.cfg` on exit. `--autodemo` runs without saving the demo world.
 
 ### Desktop / Browser (Keyboard & Mouse)
 
@@ -78,6 +87,12 @@ Uses `tools/r36s-cc.sh` (Zig cross-compiler + R36S sysroot stubs):
 cd native
 make r36s
 ```
+
+The R36S defaults to a 480×360 world with a 640×480 HUD. Use Settings → Resolution Scale to select 1.00× for native terrain or 0.50× for more performance. Existing settings take priority.
+
+On ArkOS systems with both the legacy Wayland and newer GBM Mali libraries, launch with `bash tools/r36s-gbm.sh native/camada-zero-r36s --save-dir PATH`. The wrapper resolves SDL's legacy filename to the same driver already used by EGL, GLES and GBM for this process only. Set `CZ_SYSTEM_MALI=1` to bypass it. The SSH helper `tools/r36s-run.sh` includes this workaround automatically.
+
+For frame-rate comparisons, run `./camada-zero-r36s --autodemo` on the handheld. The 15-second route reports elapsed-time FPS. Compare the same render distance and world resolution; the HUD remains at 640×480 at all scales. `make test` runs simulation and property checks on a Linux host; `make bench` measures CPU and file I/O, not GPU frame rate.
 
 ### Browser (`unkernel` static `aarch64-linux-musl` + Vite)
 

@@ -99,6 +99,7 @@ void world_destroy(World *w);
 void world_update_streaming(World *w, float player_x, float player_z, int render_radius);
 
 Chunk *world_get_chunk(World *w, int32_t cx, int32_t cz);
+const Chunk *world_get_chunk_const(const World *w, int32_t cx, int32_t cz);
 BlockId world_get_block(const World *w, int32_t x, int32_t y, int32_t z);
 uint8_t world_get_meta(const World *w, int32_t x, int32_t y, int32_t z);
 uint8_t world_get_light(const World *w, int32_t x, int32_t y, int32_t z);
@@ -128,9 +129,23 @@ void fluids_schedule_around(World *w, int32_t x, int32_t y, int32_t z);
 void fluids_tick(World *w);
 
 /* Save / load (world/world_save.c) */
+typedef enum {
+    WORLD_CHUNK_MISSING,
+    WORLD_CHUNK_LOADED,
+    WORLD_CHUNK_ERROR
+} WorldChunkLoadResult;
+
+bool world_chunk_needs_save(const World *w, const Chunk *c);
+bool world_save_chunk_disk(World *w, Chunk *c);
 bool world_save_all(World *w, const void *player_state, size_t player_state_size);
+/* Player data is opaque. Supply the exact saved size or NULL and zero to skip it. */
+bool world_load_meta_with_ticks(const char *save_dir, uint32_t *out_seed, float *out_time,
+                                uint32_t *out_day, uint64_t *out_ticks,
+                                void *out_player_state, size_t player_state_size);
 bool world_load_meta(const char *save_dir, uint32_t *out_seed, float *out_time, uint32_t *out_day,
                      void *out_player_state, size_t player_state_size);
+/* Only WORLD_CHUNK_MISSING permits procedural generation. */
+WorldChunkLoadResult world_try_load_chunk_disk(World *w, Chunk *c);
 bool world_load_chunk_disk(World *w, Chunk *c);
 bool world_has_save(const char *save_dir);
 

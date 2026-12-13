@@ -197,13 +197,11 @@ void worldgen_generate_chunk(World *w, Chunk *c) {
     uint32_t seed = w->seed;
 
     memset(c->meta, 0, sizeof(c->meta));
-    memset(c->light, 0, sizeof(c->light));
 
     int base_wx = c->cx * CHUNK_W;
     int base_wz = c->cz * CHUNK_D;
 
     int surf_y[CHUNK_W][CHUNK_D];
-    BiomeId col_biome[CHUNK_W][CHUNK_D];
     int min_h = CHUNK_H - 1;
     int max_h = 0;
 
@@ -251,7 +249,6 @@ void worldgen_generate_chunk(World *w, Chunk *c) {
             int h = cz_clampi((int)(base + detail * amp + hills * (amp * 0.6f)), 8, CHUNK_H - 16);
 
             surf_y[x][z] = h;
-            col_biome[x][z] = b;
             c->biomes[z * CHUNK_W + x] = (uint8_t)b;
             if (h < min_h) min_h = h;
             if (h > max_h) max_h = h;
@@ -264,9 +261,7 @@ void worldgen_generate_chunk(World *w, Chunk *c) {
     /* Fast horizontal slice fills */
     memset(&c->blocks[0], BLOCK_BEDROCK, 256);
     int stone_solid_top = (min_h >= 7) ? (min_h - 4) : 2;
-    for (int y = 3; y <= stone_solid_top; y++) {
-        memset(&c->blocks[y << 8], BLOCK_STONE, 256);
-    }
+    memset(&c->blocks[3 << 8], BLOCK_STONE, (size_t)(stone_solid_top - 2) << 8);
     if (top_fill + 1 < CHUNK_H) {
         memset(&c->blocks[(top_fill + 1) << 8], BLOCK_AIR, (size_t)(CHUNK_H - 1 - top_fill) << 8);
     }
@@ -277,7 +272,7 @@ void worldgen_generate_chunk(World *w, Chunk *c) {
             int32_t wx = base_wx + x;
             int32_t wz = base_wz + z;
             int h = surf_y[x][z];
-            BiomeId b = col_biome[x][z];
+            BiomeId b = (BiomeId)c->biomes[z * CHUNK_W + x];
 
             c->blocks[chunk_idx(x, 1, z)] = (uint8_t)(((hash3(seed, wx, 1, wz) & 3u) != 0) ? BLOCK_BEDROCK : BLOCK_STONE);
             c->blocks[chunk_idx(x, 2, z)] = (uint8_t)(((hash3(seed, wx, 2, wz) & 3u) == 0) ? BLOCK_BEDROCK : BLOCK_STONE);
@@ -364,6 +359,7 @@ void worldgen_generate_chunk(World *w, Chunk *c) {
                                  cz_lerpf(n1_grid[gx][gy+1][gz],   n1_grid[gx+1][gy+1][gz], fx), fy),
                         cz_lerpf(cz_lerpf(n1_grid[gx][gy][gz+1],   n1_grid[gx+1][gy][gz+1], fx),
                                  cz_lerpf(n1_grid[gx][gy+1][gz+1], n1_grid[gx+1][gy+1][gz+1], fx), fy), fz);
+                    if (n1 * n1 >= 0.014f) continue;
                     float n2 = cz_lerpf(
                         cz_lerpf(cz_lerpf(n2_grid[gx][gy][gz],     n2_grid[gx+1][gy][gz], fx),
                                  cz_lerpf(n2_grid[gx][gy+1][gz],   n2_grid[gx+1][gy+1][gz], fx), fy),
@@ -414,7 +410,7 @@ void worldgen_generate_chunk(World *w, Chunk *c) {
             BlockId top = (BlockId)c->blocks[chunk_idx(x, h, z)];
             if (c->blocks[chunk_idx(x, h + 1, z)] != BLOCK_AIR) continue;
 
-            BiomeId b = col_biome[x][z];
+            BiomeId b = (BiomeId)c->biomes[z * CHUNK_W + x];
             uint32_t rh = hash3(seed ^ 0x55AA55AAu, base_wx + x, h, base_wz + z);
 
             if (b == BIOME_TAIGA && top == BLOCK_GRASS) {
@@ -494,6 +490,14 @@ void worldgen_generate_chunk(World *w, Chunk *c) {
     place_region_structures(w, c, base_wx, base_wz, surf_y, &max_y);
 
     /* 6. Fast section_empty / section_dirty flags using max_y */
+    /* Foundations and roads can remove the previous highest block. */
+    while (max_y > 0) {
+        const uint8_t *row = &c->blocks[max_y << 8];
+        int i = 0;
+        while (i < 256 && row[i] == BLOCK_AIR) i++;
+        if (i < 256) break;
+        max_y--;
+    }
     int max_sec = max_y / SECTION_H;
     for (int s = 0; s < CHUNK_SECTIONS; s++) {
         if (s > max_sec) {
@@ -546,6 +550,17 @@ static void level_foundation(Chunk *c, int32_t bwx, int32_t bwz,
     }
 }
 
+static void place_door(Chunk *c, int32_t bwx, int32_t bwz, int32_t x, int floor_y,
+                       int32_t z, uint8_t facing, uint8_t *max_y) {
+    int lx = x - bwx, lz = z - bwz;
+    if ((unsigned)lx >= CHUNK_W || (unsigned)lz >= CHUNK_D) return;
+    for (int half = 0; half < 2; half++) {
+        int y = floor_y + 1 + half;
+        set_wblk(c, bwx, bwz, x, y, z, BLOCK_DOOR, max_y);
+        c->meta[chunk_idx(lx, y, lz)] = (uint8_t)(facing | (half << 3));
+    }
+}
+
 static void build_village(Chunk *c, int32_t bwx, int32_t bwz,
                           const int surf_y[CHUNK_W][CHUNK_D],
                           int32_t vx, int vy, int32_t vz, BiomeId vb, uint8_t *max_y) {
@@ -557,18 +572,15 @@ static void build_village(Chunk *c, int32_t bwx, int32_t bwz,
     BlockId cobble = (vb == BIOME_DESERT) ? BLOCK_SANDSTONE : BLOCK_COBBLESTONE;
     BlockId path   = (vb == BIOME_DESERT) ? BLOCK_SANDSTONE : BLOCK_GRAVEL;
 
-    /* 1. Roads (follow terrain height) & Lamp Posts */
+    /* 1. Level roads and lamp posts */
     for (int32_t wz = bwz; wz < bwz + CHUNK_D; wz++) {
-        int lz = wz - bwz;
         for (int32_t wx = bwx; wx < bwx + CHUNK_W; wx++) {
-            int lx = wx - bwx;
             bool on_ew = (wz >= vz - 1 && wz <= vz + 1 && wx >= vx - 14 && wx <= vx + 14);
             bool on_ns = (wx >= vx - 1 && wx <= vx + 1 && wz >= vz - 14 && wz <= vz + 14);
             if (on_ew || on_ns) {
-                int ry = surf_y[lx][lz];
-                if (ry < vy - 4) ry = vy;
-                c->blocks[chunk_idx(lx, ry, lz)] = (uint8_t)path;
-                if (ry + 1 < CHUNK_H) c->blocks[chunk_idx(lx, ry + 1, lz)] = BLOCK_AIR;
+                /* Keep the central streets level with both thresholds, even over water. */
+                level_foundation(c, bwx, bwz, wx, wz, wx, wz, vy, cobble, 3, max_y);
+                set_wblk(c, bwx, bwz, wx, vy, wz, path, max_y);
             }
         }
     }
@@ -629,8 +641,13 @@ static void build_village(Chunk *c, int32_t bwx, int32_t bwz,
             }
         }
         int32_t ddx = vx + cottages[ci][2], ddz = vz + cottages[ci][3];
-        set_wblk(c, bwx, bwz, ddx, vy + 1, ddz, BLOCK_DOOR, max_y);
-        set_wblk(c, bwx, bwz, ddx, vy + 2, ddz, BLOCK_AIR, max_y);
+        /* West and north doors respectively. Clip each approach independently of
+           the doorway so the path also exists across a chunk boundary. */
+        if (ci == 0)
+            level_foundation(c, bwx, bwz, vx + 2, ddz - 1, ddx - 1, ddz + 1, vy, cobble, 3, max_y);
+        else
+            level_foundation(c, bwx, bwz, ddx - 1, vz + 2, ddx + 1, ddz - 1, vy, cobble, 3, max_y);
+        place_door(c, bwx, bwz, ddx, vy, ddz, ci == 0 ? 3 : 0, max_y);
         set_wblk(c, bwx, bwz, hx + 3, vy + 3, hz + 3, BLOCK_TORCH, max_y);
         set_wblk(c, bwx, bwz, hx + 1, vy + 1, hz + 1, (ci == 0) ? BLOCK_CRAFTING_TABLE : BLOCK_FURNACE, max_y);
         set_wblk(c, bwx, bwz, hx + 5, vy + 1, hz + 5, BLOCK_BED, max_y);
@@ -730,8 +747,8 @@ static void build_watchtower(Chunk *c, int32_t bwx, int32_t bwz,
         }
         set_wblk(c, bwx, bwz, sx, sy + dy, sz - 1, BLOCK_LADDER, max_y);
     }
-    set_wblk(c, bwx, bwz, sx, sy + 1, sz + 2, BLOCK_DOOR, max_y);
-    set_wblk(c, bwx, bwz, sx, sy + 2, sz + 2, BLOCK_AIR, max_y);
+    level_foundation(c, bwx, bwz, sx - 1, sz + 3, sx + 1, sz + 3, sy, BLOCK_COBBLESTONE, 3, max_y);
+    place_door(c, bwx, bwz, sx, sy, sz + 2, 2, max_y);
     for (int dx = -2; dx <= 2; dx++) {
         for (int dz = -2; dz <= 2; dz++) {
             if ((dx == -2 || dx == 2 || dz == -2 || dz == 2) && (((dx + dz) & 1) == 0)) {
@@ -774,6 +791,7 @@ static void place_region_structures(World *w, Chunk *c, int32_t bwx, int32_t bwz
             if (rx == 0 && rz == 0) {
                 /* Guaranteed scenic village near spawn (~2.5 chunks from origin) */
                 int32_t vx = 40, vz = 40;
+                if (vx + 16 < bwx || vx - 16 > bwx + 15 || vz + 16 < bwz || vz - 16 > bwz + 15) continue;
                 BiomeId vb = BIOME_PLAINS;
                 int vy = sample_height(w->seed, vx, vz, &vb);
                 if (vb == BIOME_OCEAN || vy < SEA_LEVEL + 2) {
@@ -786,11 +804,14 @@ static void place_region_structures(World *w, Chunk *c, int32_t bwx, int32_t bwz
             uint32_t rh = hash3(w->seed ^ 0x77112233u, rx, 0, rz);
             int32_t sx = rx * REG + 20 + (int32_t)(rh % 40u);
             int32_t sz = rz * REG + 20 + (int32_t)((rh >> 8) % 40u);
+            uint32_t kind = rh & 3u;
+            int reach = kind == 0 ? 16 : 6;
+            if (kind > 1 || sx + reach < bwx || sx - reach > bwx + 15 ||
+                sz + reach < bwz || sz - reach > bwz + 15) continue;
             BiomeId sb = BIOME_PLAINS;
             int sh = sample_height(w->seed, sx, sz, &sb);
             if (sb == BIOME_OCEAN || sh < SEA_LEVEL + 2 || sh > SEA_LEVEL + 24) continue;
 
-            uint32_t kind = rh & 3u;
             if (kind == 0u && (sb == BIOME_PLAINS || sb == BIOME_FOREST || sb == BIOME_DESERT || sb == BIOME_TAIGA)) {
                 build_village(c, bwx, bwz, surf_y, sx, sh, sz, sb, max_y);
             } else if (kind == 1u) {
@@ -831,7 +852,6 @@ static bool chunk_col_clear_at(World *w, Chunk *tmp, int32_t x, int32_t z, int h
     int32_t cx = cz_div_floor(x, CHUNK_W);
     int32_t cz = cz_div_floor(z, CHUNK_D);
     if (!tmp->generated || tmp->cx != cx || tmp->cz != cz) {
-        memset(tmp, 0, sizeof(*tmp));
         tmp->cx = cx;
         tmp->cz = cz;
         worldgen_generate_chunk(w, tmp);
@@ -861,6 +881,7 @@ void worldgen_find_spawn(World *w, float *out_x, float *out_y, float *out_z) {
                 int h = 0;
                 BiomeId b = BIOME_PLAINS;
                 if (!is_safe_flat_spawn(seed, dx, dz, &h, &b)) continue;
+                if (has_fallback && b != BIOME_PLAINS && b != BIOME_FOREST) continue;
                 if (tmp && !chunk_col_clear_at(w, tmp, dx, dz, h)) continue;
                 if (b == BIOME_PLAINS || b == BIOME_FOREST) {
                     best_x = dx; best_z = dz; best_h = h;

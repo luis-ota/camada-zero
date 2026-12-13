@@ -27,43 +27,105 @@ void inventory_init_starter(Inventory *inv, GameMode mode) {
     }
 }
 
-bool inventory_add_item(Inventory *inv, ItemId id, uint8_t count, uint16_t durability) {
-    if (!inv || id == ITEM_NONE || count == 0) return false;
-
-    const ItemDef *def = item_get_def(id);
-    uint8_t max_stack = def->max_stack > 0 ? def->max_stack : 64;
-    if (durability == 0 && def->max_durability > 0) {
-        durability = def->max_durability;
-    }
-
-    uint8_t remaining = count;
-
-    /* Pass 1: Merge into existing partial stacks */
-    if (max_stack > 1) {
-        for (int i = 0; i < INV_TOTAL_SLOTS && remaining > 0; i++) {
-            ItemStack *s = &inv->slots[i];
-            if (s->id == id && s->count < max_stack) {
-                uint8_t space = (uint8_t)(max_stack - s->count);
-                uint8_t add = remaining < space ? remaining : space;
-                s->count += add;
-                remaining -= add;
+/* Fill compatible stacks before using empty slots. Leave overflow at source. */
+static bool transfer_stack(ItemStack *src, ItemStack *slots, int n) {
+    if (src->id == ITEM_NONE || !src->count) return false;
+    const ItemDef *def = item_get_def(src->id);
+    if (!def->max_stack || def->id != src->id) return false;
+    uint8_t before = src->count;
+    for (int pass = 0; pass < 2 && src->count; pass++) {
+        for (int i = 0; i < n && src->count; i++) {
+            ItemStack *dst = &slots[i];
+            bool empty = dst->id == ITEM_NONE || !dst->count;
+            if (empty != (pass == 1)) continue;
+            if (empty) {
+                *dst = (ItemStack){src->id, 0, src->durability};
+                if (!dst->durability) dst->durability = def->max_durability;
+            } else if (dst->id != src->id || dst->count >= def->max_stack) {
+                continue;
             }
+            uint8_t room = def->max_stack - dst->count;
+            uint8_t moved = src->count < room ? src->count : room;
+            dst->count += moved;
+            src->count -= moved;
         }
     }
+    if (!src->count) *src = (ItemStack){0};
+    return before != src->count;
+}
 
-    /* Pass 2: Fill empty slots */
-    for (int i = 0; i < INV_TOTAL_SLOTS && remaining > 0; i++) {
-        ItemStack *s = &inv->slots[i];
-        if (s->id == ITEM_NONE || s->count == 0) {
-            uint8_t add = remaining < max_stack ? remaining : max_stack;
-            s->id = id;
-            s->count = add;
-            s->durability = durability;
-            remaining -= add;
-        }
+static ItemStack *container_slot(BlockEntity *be, Inventory *inv, int index) {
+    if (!be || !be->active || !inv || index < 0) return NULL;
+    if (be->type == BE_CHEST) {
+        if (index < CHEST_SLOTS) return &be->data.chest.slots[index];
+        index -= CHEST_SLOTS;
+    } else if (be->type == BE_FURNACE) {
+        if (index == 0) return &be->data.furnace.input;
+        if (index == 1) return &be->data.furnace.fuel;
+        if (index == 2) return &be->data.furnace.output;
+        index -= 3;
+    } else {
+        return NULL;
     }
+    return index < INV_TOTAL_SLOTS ? &inv->slots[index] : NULL;
+}
 
-    return remaining == 0;
+static bool accepts_item(const BlockEntity *be, int slot, ItemId id) {
+    if (be->type != BE_FURNACE || slot >= 3) return true;
+    if (slot == 0) return furnace_get_smelt_result(id) != ITEM_NONE;
+    if (slot == 1) return item_get_def(id)->fuel_ticks > 0;
+    return false; /* Output is extraction-only, even during swaps. */
+}
+
+bool container_move(BlockEntity *be, Inventory *inv, int from, int to) {
+    ItemStack *src = container_slot(be, inv, from);
+    ItemStack *dst = container_slot(be, inv, to);
+    if (!src || !dst || src == dst || !src->count || src->id == ITEM_NONE ||
+        !accepts_item(be, to, src->id)) return false;
+
+    ItemId old_input = be->type == BE_FURNACE ? be->data.furnace.input.id : ITEM_NONE;
+    if (!dst->count || dst->id == ITEM_NONE ||
+        (src->id == dst->id && item_get_def(src->id)->max_stack > 1)) {
+        if (!transfer_stack(src, dst, 1)) return false;
+    } else {
+        if (!accepts_item(be, from, dst->id)) return false;
+        ItemStack tmp = *src;
+        *src = *dst;
+        *dst = tmp;
+    }
+    if (be->type == BE_FURNACE && be->data.furnace.input.id != old_input)
+        be->data.furnace.cook_ticks = 0;
+    return true;
+}
+
+bool container_quick_move(BlockEntity *be, Inventory *inv, int from) {
+    ItemStack *src = container_slot(be, inv, from);
+    if (!src || !src->count || src->id == ITEM_NONE) return false;
+    int size = be->type == BE_CHEST ? CHEST_SLOTS : 3;
+    if (from < size) {
+        if (!transfer_stack(src, inv->slots, INV_TOTAL_SLOTS)) return false;
+        if (be->type == BE_FURNACE && from == 0 && !src->count)
+            be->data.furnace.cook_ticks = 0;
+        return true;
+    }
+    if (be->type == BE_CHEST)
+        return transfer_stack(src, be->data.chest.slots, CHEST_SLOTS);
+
+    /* Prefer smelting logs over burning them. Never displace another stack. */
+    for (int i = 0; i < 2; i++) {
+        ItemStack *dst = container_slot(be, inv, i);
+        if (accepts_item(be, i, src->id) && transfer_stack(src, dst, 1)) return true;
+    }
+    return false;
+}
+
+bool inventory_add_item(Inventory *inv, ItemId id, uint8_t count, uint16_t durability) {
+    if (!inv || !count) return false;
+    Inventory next = *inv;
+    ItemStack src = {id, count, durability};
+    if (!transfer_stack(&src, next.slots, INV_TOTAL_SLOTS) || src.count) return false;
+    *inv = next;
+    return true;
 }
 
 int inventory_count_item(const Inventory *inv, ItemId id) {
@@ -248,8 +310,8 @@ void dropped_items_update(GameState *gs, float dt) {
                 d->z += (dz / dist) * 6.0f * dt;
             }
             if (dist_sq < 1.21f) {
-                if (inventory_add_item(&p->inv, d->stack.id, d->stack.count, d->stack.durability)) {
-                    d->active = false;
+                if (transfer_stack(&d->stack, p->inv.slots, INV_TOTAL_SLOTS)) {
+                    d->active = d->stack.count > 0;
                     audio_play(SFX_PICKUP, gs->settings.sfx_volume);
                 }
             }

@@ -7,13 +7,14 @@
 #include <string.h>
 
 static float g_nav_repeat_timer = 0.0f;
+static int g_nav_direction = -1;
 static bool g_focus_recipes = false;
 static int g_recipe_cursor = 0;
 static int g_recipe_scroll = 0;
 static int g_catalog_cursor = 0;
 static int g_catalog_scroll = 0;
 static bool g_last_have_save = false;
-static ScreenState g_prev_screen = SCREEN_TITLE;
+static ScreenState g_prev_screen = SCREEN_LOADING;
 
 #define MAX_SORTED_RECIPES 128
 
@@ -263,7 +264,7 @@ static void swap_stacks(ItemStack *a, ItemStack *b) {
             int move = a->count < space ? a->count : space;
             b->count += (uint8_t)move;
             a->count -= (uint8_t)move;
-            if (a->count == 0) a->id = ITEM_NONE;
+            if (a->count == 0) *a = (ItemStack){0};
             return;
         }
     }
@@ -282,41 +283,86 @@ static ItemStack *get_inv_slot_ptr(Player *p, int idx) {
     return NULL;
 }
 
-static void nav_directions(const InputState *in, float dt, bool *up, bool *down, bool *left, bool *right) {
-    *up = in->pressed[ACT_UP];
-    *down = in->pressed[ACT_DOWN];
-    *left = in->pressed[ACT_LEFT];
-    *right = in->pressed[ACT_RIGHT];
-
-    bool stick_active = (fabsf(in->ly) > 0.55f || fabsf(in->lx) > 0.55f ||
-                         in->down[ACT_UP] || in->down[ACT_DOWN] ||
-                         in->down[ACT_LEFT] || in->down[ACT_RIGHT]);
-    if (!stick_active) {
-        g_nav_repeat_timer = 0.0f;
-        return;
+static int nav_direction(const InputState *in, float dt) {
+    int dir = -1;
+    for (int i = ACT_UP; i <= ACT_RIGHT; i++) {
+        if (in->pressed[i]) { dir = i; break; }
+        if (in->down[i] && dir < 0) dir = i;
     }
+    if (dir < 0) {
+        float x = fabsf(in->lx), y = fabsf(in->ly);
+        if (y >= x && y > 0.55f) dir = in->ly < 0 ? ACT_UP : ACT_DOWN;
+        else if (x > 0.55f) dir = in->lx < 0 ? ACT_LEFT : ACT_RIGHT;
+    }
+    if (dir < 0 || dir != g_nav_direction || in->pressed[dir]) {
+        g_nav_direction = dir;
+        g_nav_repeat_timer = 0.32f;
+        return dir;
+    }
+    g_nav_repeat_timer -= dt;
+    if (g_nav_repeat_timer > 0) return -1;
+    g_nav_repeat_timer = 0.12f;
+    return dir;
+}
 
-    if (g_nav_repeat_timer <= 0.0f) {
-        if (in->ly < -0.55f) *up = true;
-        if (in->ly > 0.55f)  *down = true;
-        if (in->lx < -0.55f) *left = true;
-        if (in->lx > 0.55f)  *right = true;
-        if (*up || *down || *left || *right) {
-            g_nav_repeat_timer = 0.22f;
-        }
+/* Convert storage indices to visible rows: container, backpack, hotbar. */
+static int move_slot(int slot, int dir, int prefix) {
+    if (dir < 0) return slot;
+    int rows = prefix == CHEST_SLOTS ? 3 : 0;
+    int base = prefix == ARMOR_SLOTS ? 0 : prefix;
+    int index = slot - base;
+    if (prefix == ARMOR_SLOTS && index >= INV_TOTAL_SLOTS) {
+        int col = index - INV_TOTAL_SLOTS;
+        if (dir == ACT_DOWN) return HOTBAR_SLOTS + col;
+        if (dir == ACT_UP) return col;
+        return INV_TOTAL_SLOTS + (col + ARMOR_SLOTS + (dir == ACT_RIGHT ? 1 : -1)) % ARMOR_SLOTS;
+    }
+    if (prefix == 3 && slot < 3) {
+        if (dir == ACT_LEFT || dir == ACT_RIGHT) return slot == 2 ? 0 : 2;
+        if (dir == ACT_DOWN) return slot == 0 ? 1 : base + HOTBAR_SLOTS + (slot == 1 ? 1 : 5);
+        return slot == 1 ? 0 : base + (slot == 0 ? 1 : 5);
+    }
+    int pos = slot < base ? slot : rows * HOTBAR_SLOTS + (index + INV_TOTAL_SLOTS - HOTBAR_SLOTS) % INV_TOTAL_SLOTS;
+    int row = pos / HOTBAR_SLOTS;
+    int col = pos % HOTBAR_SLOTS;
+    if (dir == ACT_LEFT || dir == ACT_RIGHT) {
+        col = (col + HOTBAR_SLOTS + (dir == ACT_RIGHT ? 1 : -1)) % HOTBAR_SLOTS;
     } else {
-        g_nav_repeat_timer -= dt;
-        if (g_nav_repeat_timer <= 0.0f) {
-            if (in->down[ACT_UP] || in->ly < -0.55f) *up = true;
-            if (in->down[ACT_DOWN] || in->ly > 0.55f) *down = true;
-            if (in->down[ACT_LEFT] || in->lx < -0.55f) *left = true;
-            if (in->down[ACT_RIGHT] || in->lx > 0.55f) *right = true;
-            g_nav_repeat_timer = 0.13f;
+        row += dir == ACT_DOWN ? 1 : -1;
+        if (row < 0 || row >= rows + 4) {
+            if (prefix == ARMOR_SLOTS && col < ARMOR_SLOTS) return INV_TOTAL_SLOTS + col;
+            if (prefix == 3) return col >= 4 ? 2 : (row < 0 ? 1 : 0);
+            row = row < 0 ? rows + 3 : 0;
         }
+    }
+    if (row < rows) return row * HOTBAR_SLOTS + col;
+    return base + ((row - rows + 1) % 4) * HOTBAR_SLOTS + col;
+}
+
+static bool fits_slot(int slot, const ItemStack *stack) {
+    if (slot < INV_TOTAL_SLOTS || stack->id == ITEM_NONE) return true;
+    const ItemDef *def = item_get_def(stack->id);
+    return def && (int)def->armor_slot == slot - INV_TOTAL_SLOTS + 1;
+}
+
+static void enter_screen(GameState *gs) {
+    UIState *ui = &gs->ui;
+    if (ui->screen == g_prev_screen) return;
+    g_prev_screen = ui->screen;
+    g_nav_direction = -1;
+    if (ui->screen == SCREEN_TITLE) {
+        g_last_have_save = world_has_save(gs->save_dir);
+    } else if (ui->screen == SCREEN_CRAFTING || ui->screen == SCREEN_INVENTORY) {
+        g_focus_recipes = ui->screen == SCREEN_CRAFTING;
+        ui->crafting_at_table = g_focus_recipes;
+        ui->inv_cursor = gs->player.inv.selected_hotbar;
+        ui->inv_grabbed_slot = -1;
+        g_recipe_cursor = g_recipe_scroll = 0;
     }
 }
 
 void ui_init(UIState *ui) {
+    g_prev_screen = SCREEN_LOADING;
     memset(ui, 0, sizeof(*ui));
     ui->screen = SCREEN_TITLE;
     ui->inv_grabbed_slot = -1;
@@ -341,19 +387,7 @@ void ui_update(GameState *gs, float dt) {
         if (ui->toast_timer < 0.0f) ui->toast_timer = 0.0f;
     }
 
-    /* Auto-focus Crafting tab when opening a Crafting Table */
-    if (ui->screen != g_prev_screen) {
-        if (ui->screen == SCREEN_CRAFTING) {
-            g_focus_recipes = true;
-            g_recipe_cursor = 0;
-            g_recipe_scroll = 0;
-            ui->inv_grabbed_slot = -1;
-        } else if (ui->screen == SCREEN_INVENTORY) {
-            g_recipe_cursor = 0;
-            g_recipe_scroll = 0;
-        }
-        g_prev_screen = ui->screen;
-    }
+    enter_screen(gs);
 
     /* Handle death transition */
     if (ui->screen == SCREEN_PLAYING && gs->player.dead) {
@@ -408,14 +442,14 @@ void ui_update(GameState *gs, float dt) {
         return;
     }
 
-    bool up, down, left, right;
-    nav_directions(in, dt, &up, &down, &left, &right);
+    int dir = nav_direction(in, dt);
+    bool up = dir == ACT_UP, down = dir == ACT_DOWN;
+    bool left = dir == ACT_LEFT, right = dir == ACT_RIGHT;
     bool confirm = in->pressed[ACT_A];
-    bool back = in->pressed[ACT_B];
+    bool back = in->pressed[ACT_B] || in->pressed[ACT_START];
 
     switch (ui->screen) {
         case SCREEN_TITLE: {
-            g_last_have_save = world_has_save(gs->save_dir);
             int count = g_last_have_save ? 6 : 5;
             if (up)   { ui->cursor = (ui->cursor + count - 1) % count; audio_play(SFX_UI_MOVE, 0.5f); }
             if (down) { ui->cursor = (ui->cursor + 1) % count; audio_play(SFX_UI_MOVE, 0.5f); }
@@ -452,7 +486,7 @@ void ui_update(GameState *gs, float dt) {
                 ui->new_world_mode = (ui->new_world_mode == GAMEMODE_SURVIVAL) ? GAMEMODE_CREATIVE : GAMEMODE_SURVIVAL;
                 audio_play(SFX_UI_MOVE, 0.5f);
             } else if (ui->cursor == 1 && (left || right || confirm)) {
-                ui->new_world_diff = (ui->new_world_diff + 1) % 3;
+                ui->new_world_diff = (ui->new_world_diff + (left ? 2 : 1)) % 3;
                 audio_play(SFX_UI_MOVE, 0.5f);
             } else if (ui->cursor == 2 && (left || right || confirm)) {
                 ui->new_world_seed = (uint32_t)rand() ^ 0x5A17u;
@@ -472,7 +506,7 @@ void ui_update(GameState *gs, float dt) {
             const int count = 9;
             if (up)   { ui->cursor = (ui->cursor + count - 1) % count; audio_play(SFX_UI_MOVE, 0.5f); }
             if (down) { ui->cursor = (ui->cursor + 1) % count; audio_play(SFX_UI_MOVE, 0.5f); }
-            if (back || in->pressed[ACT_START]) {
+            if (back) {
                 ui->screen = SCREEN_PLAYING;
                 audio_play(SFX_UI_CONFIRM, 0.6f);
                 break;
@@ -485,7 +519,7 @@ void ui_update(GameState *gs, float dt) {
                 gs->player.flying = (gs->mode == GAMEMODE_CREATIVE) ? gs->player.flying : false;
                 audio_play(SFX_UI_MOVE, 0.5f);
             } else if (ui->cursor == 2 && (left || right || confirm)) {
-                gs->difficulty = (Difficulty)((gs->difficulty + 1) % 3);
+                gs->difficulty = (Difficulty)((gs->difficulty + (left ? 2 : 1)) % 3);
                 audio_play(SFX_UI_MOVE, 0.5f);
             } else if (ui->cursor == 3 && (left || right)) {
                 gs->settings.render_distance = cz_clampi(gs->settings.render_distance + (right ? 1 : -1), 2, 6);
@@ -502,11 +536,10 @@ void ui_update(GameState *gs, float dt) {
                 ui->cursor = 0;
                 audio_play(SFX_UI_CONFIRM, 0.6f);
             } else if (ui->cursor == 7 && confirm) {
-                game_save_world(gs);
-                audio_play(SFX_UI_CONFIRM, 0.7f);
+                if (game_save_world(gs)) audio_play(SFX_UI_CONFIRM, 0.7f);
             } else if (ui->cursor == 8 && confirm) {
-                audio_play(SFX_UI_CONFIRM, 0.7f);
                 game_return_to_title(gs, true);
+                if (!gs->world) audio_play(SFX_UI_CONFIRM, 0.7f);
             }
             break;
         }
@@ -526,9 +559,8 @@ void ui_update(GameState *gs, float dt) {
                 renderer_set_render_distance(gs->renderer, gs->settings.render_distance);
                 audio_play(SFX_UI_MOVE, 0.5f);
             } else if (ui->cursor == 1 && (left || right || confirm)) {
-                if (gs->settings.res_scale < 0.6f) gs->settings.res_scale = 0.75f;
-                else if (gs->settings.res_scale < 0.9f) gs->settings.res_scale = 1.0f;
-                else gs->settings.res_scale = 0.5f;
+                int step = (int)roundf(gs->settings.res_scale * 4.0f) - 2;
+                gs->settings.res_scale = 0.5f + 0.25f * ((step + (left ? 2 : 1)) % 3);
                 renderer_set_resolution_scale(gs->renderer, gs->settings.res_scale);
                 audio_play(SFX_UI_MOVE, 0.5f);
             } else if (ui->cursor == 2 && (left || right || confirm)) {
@@ -564,7 +596,7 @@ void ui_update(GameState *gs, float dt) {
 
         case SCREEN_INVENTORY:
         case SCREEN_CRAFTING: {
-            if (back || in->pressed[ACT_X] || in->pressed[ACT_START]) {
+            if (back || in->pressed[ACT_X]) {
                 ui->inv_grabbed_slot = -1;
                 ui->screen = SCREEN_PLAYING;
                 audio_play(SFX_UI_MOVE, 0.5f);
@@ -577,16 +609,13 @@ void ui_update(GameState *gs, float dt) {
                 }
             } else if (in->pressed[ACT_R1]) {
                 if (!g_focus_recipes) {
+                    ui->inv_grabbed_slot = -1;
                     g_focus_recipes = true;
                     audio_play(SFX_UI_MOVE, 0.5f);
                 }
             }
             if (!g_focus_recipes) {
-                int total = INV_TOTAL_SLOTS + ARMOR_SLOTS;
-                if (left)  ui->inv_cursor = (ui->inv_cursor + total - 1) % total;
-                if (right) ui->inv_cursor = (ui->inv_cursor + 1) % total;
-                if (up)    ui->inv_cursor = (ui->inv_cursor + total - 9) % total;
-                if (down)  ui->inv_cursor = (ui->inv_cursor + 9) % total;
+                ui->inv_cursor = move_slot(ui->inv_cursor, dir, ARMOR_SLOTS);
                 if (confirm) {
                     if (ui->inv_grabbed_slot < 0) {
                         ItemStack *st = get_inv_slot_ptr(&gs->player, ui->inv_cursor);
@@ -597,6 +626,10 @@ void ui_update(GameState *gs, float dt) {
                     } else {
                         ItemStack *src = get_inv_slot_ptr(&gs->player, ui->inv_grabbed_slot);
                         ItemStack *dst = get_inv_slot_ptr(&gs->player, ui->inv_cursor);
+                        if (!src || !dst || !fits_slot(ui->inv_cursor, src) || !fits_slot(ui->inv_grabbed_slot, dst)) {
+                            ui_show_toast(ui, "Choose the matching armor slot", 1.5f);
+                            break;
+                        }
                         swap_stacks(src, dst);
                         ui->inv_grabbed_slot = -1;
                         audio_play(SFX_UI_CONFIRM, 0.6f);
@@ -614,8 +647,19 @@ void ui_update(GameState *gs, float dt) {
                     if (g_recipe_cursor < g_recipe_scroll) g_recipe_scroll = g_recipe_cursor;
                     if (g_recipe_cursor >= g_recipe_scroll + 8) g_recipe_scroll = g_recipe_cursor - 7;
                     if (confirm) {
-                        const CraftingRecipe *rec = crafting_get_recipe(sorted[g_recipe_cursor]);
+                        int selected = sorted[g_recipe_cursor];
+                        const CraftingRecipe *rec = crafting_get_recipe(selected);
                         if (rec && crafting_execute(&gs->player.inv, rec, ui->crafting_at_table)) {
+                            /* Craftability changes the sort order, not the selection. */
+                            rcount = build_sorted_recipes(&gs->player.inv, ui->crafting_at_table,
+                                                          sorted, MAX_SORTED_RECIPES, NULL);
+                            for (int i = 0; i < rcount; i++) {
+                                if (sorted[i] == selected) {
+                                    g_recipe_cursor = i;
+                                    g_recipe_scroll = cz_clampi(g_recipe_scroll, i > 7 ? i - 7 : 0, i);
+                                    break;
+                                }
+                            }
                             audio_play(SFX_UI_CONFIRM, 0.85f);
                             char msg[64];
                             snprintf(msg, sizeof(msg), "Crafted %s x%d!",
@@ -623,6 +667,8 @@ void ui_update(GameState *gs, float dt) {
                             ui_show_toast(ui, msg, 1.8f);
                         } else if (rec && rec->requires_table && !ui->crafting_at_table) {
                             ui_show_toast(ui, "Needs a Crafting Table!", 1.5f);
+                        } else if (rec && crafting_can_craft(&gs->player.inv, rec, ui->crafting_at_table)) {
+                            ui_show_toast(ui, "Make space in your inventory", 1.5f);
                         } else {
                             ui_show_toast(ui, "Need more materials!", 1.4f);
                         }
@@ -632,90 +678,69 @@ void ui_update(GameState *gs, float dt) {
             break;
         }
 
-        case SCREEN_FURNACE: {
-            const int total = 3 + INV_TOTAL_SLOTS;
-            if (back || in->pressed[ACT_START]) {
-                ui->inv_grabbed_slot = -1;
-                ui->screen = SCREEN_PLAYING;
-                audio_play(SFX_UI_MOVE, 0.5f);
-                break;
-            }
-            if (left)  ui->inv_cursor = (ui->inv_cursor + total - 1) % total;
-            if (right) ui->inv_cursor = (ui->inv_cursor + 1) % total;
-            if (up)    ui->inv_cursor = (ui->inv_cursor + total - 9) % total;
-            if (down)  ui->inv_cursor = (ui->inv_cursor + 9) % total;
-            if (confirm) {
-                BlockEntity *be = world_get_block_entity(gs->world, ui->open_be_x, ui->open_be_y, ui->open_be_z);
-                if (!be || be->type != BE_FURNACE) {
-                    ui->screen = SCREEN_PLAYING;
-                    break;
-                }
-                ItemStack *cur_ptr = NULL;
-                if (ui->inv_cursor == 0) cur_ptr = &be->data.furnace.input;
-                else if (ui->inv_cursor == 1) cur_ptr = &be->data.furnace.fuel;
-                else if (ui->inv_cursor == 2) cur_ptr = &be->data.furnace.output;
-                else cur_ptr = &gs->player.inv.slots[ui->inv_cursor - 3];
-
-                if (ui->inv_grabbed_slot < 0) {
-                    if (cur_ptr && cur_ptr->id != ITEM_NONE) {
-                        ui->inv_grabbed_slot = ui->inv_cursor;
-                        audio_play(SFX_UI_MOVE, 0.5f);
-                    }
-                } else {
-                    ItemStack *src_ptr = NULL;
-                    if (ui->inv_grabbed_slot == 0) src_ptr = &be->data.furnace.input;
-                    else if (ui->inv_grabbed_slot == 1) src_ptr = &be->data.furnace.fuel;
-                    else if (ui->inv_grabbed_slot == 2) src_ptr = &be->data.furnace.output;
-                    else src_ptr = &gs->player.inv.slots[ui->inv_grabbed_slot - 3];
-                    swap_stacks(src_ptr, cur_ptr);
-                    ui->inv_grabbed_slot = -1;
-                    audio_play(SFX_UI_CONFIRM, 0.6f);
-                }
-            }
-            break;
-        }
-
+        case SCREEN_FURNACE:
         case SCREEN_CHEST: {
-            const int total = CHEST_SLOTS + INV_TOTAL_SLOTS;
-            if (back || in->pressed[ACT_START]) {
+            if (in->pressed[ACT_B] && ui->inv_grabbed_slot >= 0) {
+                ui->inv_grabbed_slot = -1;
+                break;
+            }
+            if (back || in->pressed[ACT_X]) {
                 ui->inv_grabbed_slot = -1;
                 ui->screen = SCREEN_PLAYING;
                 audio_play(SFX_UI_MOVE, 0.5f);
                 break;
             }
-            if (left)  ui->inv_cursor = (ui->inv_cursor + total - 1) % total;
-            if (right) ui->inv_cursor = (ui->inv_cursor + 1) % total;
-            if (up)    ui->inv_cursor = (ui->inv_cursor + total - 9) % total;
-            if (down)  ui->inv_cursor = (ui->inv_cursor + 9) % total;
-            if (confirm) {
-                BlockEntity *be = world_get_block_entity(gs->world, ui->open_be_x, ui->open_be_y, ui->open_be_z);
-                if (!be || be->type != BE_CHEST) {
-                    ui->screen = SCREEN_PLAYING;
-                    break;
-                }
-                ItemStack *cur_ptr = (ui->inv_cursor < CHEST_SLOTS)
-                    ? &be->data.chest.slots[ui->inv_cursor]
-                    : &gs->player.inv.slots[ui->inv_cursor - CHEST_SLOTS];
+            bool chest = ui->screen == SCREEN_CHEST;
+            int size = chest ? CHEST_SLOTS : 3;
+            ui->inv_cursor = move_slot(ui->inv_cursor, dir, size);
+            bool quick = in->pressed[ACT_Y];
+            if (!confirm && !quick) break;
 
-                if (ui->inv_grabbed_slot < 0) {
-                    if (cur_ptr->id != ITEM_NONE) {
-                        ui->inv_grabbed_slot = ui->inv_cursor;
-                        audio_play(SFX_UI_MOVE, 0.5f);
-                    }
-                } else {
-                    ItemStack *src_ptr = (ui->inv_grabbed_slot < CHEST_SLOTS)
-                        ? &be->data.chest.slots[ui->inv_grabbed_slot]
-                        : &gs->player.inv.slots[ui->inv_grabbed_slot - CHEST_SLOTS];
-                    swap_stacks(src_ptr, cur_ptr);
-                    ui->inv_grabbed_slot = -1;
-                    audio_play(SFX_UI_CONFIRM, 0.6f);
-                }
+            BlockEntity *be = world_get_block_entity(gs->world, ui->open_be_x, ui->open_be_y, ui->open_be_z);
+            if (!be || be->type != (chest ? BE_CHEST : BE_FURNACE)) {
+                ui->inv_grabbed_slot = -1;
+                ui->screen = SCREEN_PLAYING;
+                ui_show_toast(ui, "Container unavailable", 1.5f);
+                break;
             }
+            Inventory *inv = &gs->player.inv;
+            int to = ui->inv_cursor;
+            int from = ui->inv_grabbed_slot;
+            if (!quick && from < 0) {
+                const ItemStack *slot;
+                if (to >= size) slot = &inv->slots[to - size];
+                else if (chest) slot = &be->data.chest.slots[to];
+                else if (to == 0) slot = &be->data.furnace.input;
+                else if (to == 1) slot = &be->data.furnace.fuel;
+                else slot = &be->data.furnace.output;
+                if (slot->id != ITEM_NONE && slot->count) {
+                    ui->inv_grabbed_slot = to;
+                    audio_play(SFX_UI_MOVE, 0.5f);
+                }
+                break;
+            }
+            if (!quick && from == to) {
+                ui->inv_grabbed_slot = -1;
+                break;
+            }
+            if (from < 0) from = to;
+            bool moved = quick ? container_quick_move(be, inv, from) : container_move(be, inv, from, to);
+            if (!moved) {
+                ui_show_toast(ui, quick ? "No compatible space" : "Cannot move to this slot", 1.5f);
+                break;
+            }
+            if (quick || from < size || to < size) {
+                Chunk *chunk = world_get_chunk(gs->world, cz_div_floor(be->x, CHUNK_W),
+                                               cz_div_floor(be->z, CHUNK_D));
+                if (chunk) chunk->modified = true;
+            }
+            ui->inv_grabbed_slot = -1;
+            audio_play(SFX_UI_CONFIRM, 0.6f);
             break;
         }
 
         case SCREEN_CREATIVE_CATALOG: {
-            if (back || in->pressed[ACT_X] || in->pressed[ACT_START]) {
+            if (back || in->pressed[ACT_X]) {
                 ui->screen = SCREEN_PLAYING;
                 audio_play(SFX_UI_MOVE, 0.5f);
                 break;
@@ -755,9 +780,9 @@ void ui_update(GameState *gs, float dt) {
                 player_respawn(gs);
                 ui->screen = SCREEN_PLAYING;
                 audio_play(SFX_UI_CONFIRM, 0.7f);
-            } else if (back) {
-                game_return_to_title(gs, false);
-                audio_play(SFX_UI_MOVE, 0.6f);
+            } else if (in->pressed[ACT_B]) {
+                game_return_to_title(gs, true);
+                if (!gs->world) audio_play(SFX_UI_MOVE, 0.6f);
             }
             break;
         }
@@ -781,6 +806,7 @@ void menus_render(GameState *gs) {
     Renderer *r = gs->renderer;
     UIState *ui = &gs->ui;
 
+    enter_screen(gs);
     if (ui->screen == SCREEN_PLAYING) return;
 
     if (ui->screen == SCREEN_TITLE || ui->screen == SCREEN_NEW_WORLD) {
@@ -897,7 +923,7 @@ void menus_render(GameState *gs) {
             snprintf(lines[4], 64, "Invert Y Axis: %s", gs->settings.invert_y ? "ON" : "OFF");
             snprintf(lines[5], 64, "Show HUD: %s", gs->settings.show_hud ? "ON" : "OFF");
             snprintf(lines[6], 64, "Show Telemetry: %s", gs->settings.show_fps ? "ON" : "OFF");
-            snprintf(lines[7], 64, "SFX Volume: %d%%", (int)(gs->settings.sfx_volume * 100.0f + 0.5f));
+            snprintf(lines[7], 64, "Master Volume: %d%%", (int)(gs->settings.sfx_volume * 100.0f + 0.5f));
             snprintf(lines[8], 64, "Controller & Button Test");
             snprintf(lines[9], 64, "Back");
 
@@ -1079,7 +1105,7 @@ void menus_render(GameState *gs) {
                     /* Big Obvious Action Footer */
                     renderer_draw_rect(r, rx + 4, 380, 268, 22,
                                        can ? 36 : 72, can ? 132 : 52, can ? 58 : 30, 240);
-                    const char *cta = can ? "A: Craft now!" :
+                    const char *cta = !g_focus_recipes ? "R1: Select recipe" : can ? "A: Craft now!" :
                                       (rec->requires_table && !ui->crafting_at_table
                                        ? "Needs Crafting Table" : "Need more materials");
                     float cw = font_measure_width(cta, 1.15f);
@@ -1221,7 +1247,7 @@ void menus_render(GameState *gs) {
             float s1w = font_measure_width(sub1, 1.5f);
             font_draw_text_shadow(r, (CZ_SCREEN_W - s1w) * 0.5f, 240, sub1, 1.5f, 255, 255, 255, 255);
 
-            const char *sub2 = "Press B for Title Screen";
+            const char *sub2 = "B: Save and return to title";
             float s2w = font_measure_width(sub2, 1.5f);
             font_draw_text_shadow(r, (CZ_SCREEN_W - s2w) * 0.5f, 276, sub2, 1.5f, 210, 210, 220, 255);
             break;
@@ -1233,12 +1259,14 @@ void menus_render(GameState *gs) {
             font_draw_text_shadow(r, 40, 58, "Press START to return", 1.0f, 200, 210, 220, 255);
 
             char info[128];
-            snprintf(info, sizeof(info), "Device: %s (GUID: %s)", gs->input.controller_name, gs->input.controller_guid);
-            font_draw_text_shadow(r, 40, 78, info, 1.0f, 245, 235, 150, 255);
+            snprintf(info, sizeof(info), "Device: %.61s", gs->input.controller_name);
+            font_draw_text_shadow(r, 40, 74, info, 1.0f, 245, 235, 150, 255);
+            snprintf(info, sizeof(info), "GUID: %s", gs->input.controller_guid);
+            font_draw_text_shadow(r, 40, 88, info, 1.0f, 190, 200, 215, 255);
 
             snprintf(info, sizeof(info), "Left Stick: (%.2f, %.2f)   Right Stick: (%.2f, %.2f)",
                      gs->input.lx, gs->input.ly, gs->input.rx, gs->input.ry);
-            font_draw_text_shadow(r, 40, 96, info, 1.0f, 200, 245, 200, 255);
+            font_draw_text_shadow(r, 40, 104, info, 1.0f, 200, 245, 200, 255);
 
             static const char *act_names[ACT_COUNT] = {
                 "A (b1)", "B (b0)", "X (b2)", "Y (b3)",
@@ -1266,5 +1294,18 @@ void menus_render(GameState *gs) {
 
         default:
             break;
+    }
+    if (ui->screen == SCREEN_CHEST || ui->screen == SCREEN_FURNACE) {
+        const char *hint = ui->inv_grabbed_slot < 0 ? "A: Pick up   Y: Quick move   B/X: Close"
+                                                    : "A: Place   Y: Quick move   B: Cancel";
+        font_draw_text_shadow(r, 156, 386, hint, 1.0f, 210, 220, 235, 255);
+    }
+    if (ui->screen != SCREEN_INVENTORY && ui->screen != SCREEN_CRAFTING &&
+        ui->toast_timer > 0 && ui->toast_text[0]) {
+        float width = font_measure_width(ui->toast_text, 1.0f);
+        float x = (CZ_SCREEN_W - width) * 0.5f;
+        float y = ui->screen == SCREEN_TITLE ? 398.0f : 458.0f;
+        renderer_draw_rect(r, x - 10, y - 5, width + 20, 20, 10, 12, 18, 248);
+        font_draw_text_shadow(r, x, y, ui->toast_text, 1.0f, 255, 232, 126, 255);
     }
 }

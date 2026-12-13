@@ -1,5 +1,5 @@
 #include "core/mobs_api.h"
-#include "core/game.h"
+#include "mobs/collision.h"
 #include <math.h>
 
 static uint32_t s_combat_rng = 0x13579BDFu;
@@ -113,7 +113,7 @@ static void mob_drop_loot(GameState *gs, const Mob *m) {
 void combat_damage_mob(GameState *gs, int mob_idx, float damage, float kb_x, float kb_y, float kb_z) {
     if (!gs || mob_idx < 0 || mob_idx >= MAX_MOBS) return;
     Mob *m = &gs->mobs[mob_idx];
-    if (!m->active) return;
+    if (!m->active || damage <= 0.0f) return;
 
     /* Brief invulnerability window prevents multi-hit per swing */
     if (m->hurt_timer > 0.25f) return;
@@ -125,7 +125,7 @@ void combat_damage_mob(GameState *gs, int mob_idx, float damage, float kb_x, flo
     m->vz += kb_z;
     if (kb_y > 0.5f) m->on_ground = false;
 
-    audio_play(SFX_HURT, 0.75f);
+    audio_play(SFX_HURT, gs->settings.sfx_volume * 0.75f);
     particles_spawn_burst(gs->particles, m->x, m->y + m->height * 0.5f, m->z, 220, 40, 40, 8);
 
     if (!m->hostile) {
@@ -147,48 +147,29 @@ void combat_damage_mob(GameState *gs, int mob_idx, float damage, float kb_x, flo
 }
 
 bool combat_player_melee_attack(GameState *gs) {
-    if (!gs || gs->player.dead) return false;
+    if (!gs || !gs->world || gs->player.dead) return false;
     Player *p = &gs->player;
     if (p->attack_cooldown > 0.0f) return false;
 
-    p->attack_cooldown = 0.35f;
     p->swing_timer = 0.25f;
 
     float cp = cosf(p->pitch);
     Vec3 dir = {
         sinf(p->yaw) * cp,
         sinf(p->pitch),
-        cosf(p->yaw) * cp
+        -cosf(p->yaw) * cp
     };
     Vec3 origin = {p->x, p->y + p->eye_height, p->z};
 
-    const float reach = 3.6f;
-    int best_idx = -1;
-    float best_t = reach + 1.0f;
-
-    for (int i = 0; i < MAX_MOBS; i++) {
-        const Mob *m = &gs->mobs[i];
-        if (!m->active) continue;
-
-        float hw = m->width * 0.5f + 0.15f;
-        AABB box = {
-            m->x - hw, m->y - 0.1f, m->z - hw,
-            m->x + hw, m->y + m->height + 0.1f, m->z + hw
-        };
-        float t = 0.0f;
-        if (ray_aabb_hit(origin, dir, box, reach, &t) && t < best_t) {
-            best_t = t;
-            best_idx = i;
-        }
-    }
-
-    if (best_idx < 0) return false;
+    int best_idx = melee_target(gs, origin, dir);
+    if (best_idx < 0 || gs->mobs[best_idx].hurt_timer > 0.25f) return false;
+    p->attack_cooldown = 0.35f;
 
     ItemStack *held = inventory_get_held(&p->inv);
     const ItemDef *def = (held && held->id != ITEM_NONE) ? item_get_def(held->id) : NULL;
     float dmg = (def && def->attack_damage > 0.0f) ? def->attack_damage : 1.0f;
 
-    bool crit = (!p->on_ground && !p->in_water && p->vy < -0.5f);
+    bool crit = !p->flying && !p->in_water && !p->in_lava && p->fall_distance > 0 && p->vy < -0.5f;
     if (crit) dmg *= 1.5f;
 
     Mob *target = &gs->mobs[best_idx];
@@ -202,7 +183,10 @@ bool combat_player_melee_attack(GameState *gs) {
     if (crit) {
         particles_spawn_burst(gs->particles, target->x, target->y + target->height * 0.7f, target->z, 255, 230, 80, 10);
     }
-    inventory_damage_held_tool(&p->inv);
+    if (gs->mode == GAMEMODE_SURVIVAL) {
+        inventory_damage_held_tool(&p->inv);
+        p->exhaustion += 0.1f;
+    }
     return true;
 }
 
@@ -226,15 +210,51 @@ void combat_fire_arrow(GameState *gs, bool from_player, Vec3 origin, Vec3 dir, f
             pr->damage = damage;
             pr->life = 60.0f;
             pr->stuck = false;
-            audio_play(SFX_BOW, 0.7f);
+            audio_play(SFX_BOW, gs->settings.sfx_volume * 0.7f);
             return;
         }
     }
 }
 
 void combat_explode(GameState *gs, float x, float y, float z, float radius, float max_damage) {
-    if (!gs || !gs->world) return;
+    if (!gs || !gs->world || radius <= 0.0f) return;
     World *w = gs->world;
+
+    /* Resolve exposure while the shielding terrain is still intact. */
+    Vec3 center = {x, y, z};
+    float dmg_radius = radius * 1.6f;
+    for (int i = 0; i < MAX_MOBS; i++) {
+        Mob *m = &gs->mobs[i];
+        if (!m->active) continue;
+        float dx = m->x - x;
+        float dy = (m->y + m->height * 0.5f) - y;
+        float dz = m->z - z;
+        float d = sqrtf(dx * dx + dy * dy + dz * dz);
+        if (d < dmg_radius && !raycast_solid(w, center, (Vec3){dx, dy, dz}, d).hit) {
+            float falloff = 1.0f - (d / dmg_radius);
+            float inv = (d > 0.05f) ? (1.0f / d) : 1.0f;
+            combat_damage_mob(gs, i, max_damage * falloff,
+                              dx * inv * 8.0f * falloff,
+                              5.0f * falloff,
+                              dz * inv * 8.0f * falloff);
+        }
+    }
+
+    Player *p = &gs->player;
+    if (!p->dead && gs->mode == GAMEMODE_SURVIVAL) {
+        float dx = p->x - x;
+        float dy = (p->y + p->eye_height * 0.5f) - y;
+        float dz = p->z - z;
+        float d = sqrtf(dx * dx + dy * dy + dz * dz);
+        if (d < dmg_radius && !raycast_solid(w, center, (Vec3){dx, dy, dz}, d).hit) {
+            float falloff = 1.0f - (d / dmg_radius);
+            float inv = (d > 0.05f) ? (1.0f / d) : 1.0f;
+            player_damage(gs, max_damage * falloff,
+                          dx * inv * 9.0f * falloff,
+                          6.0f * falloff,
+                          dz * inv * 9.0f * falloff);
+        }
+    }
 
     int32_t r_ceil = (int32_t)ceilf(radius);
     int32_t cx = cz_floori(x);
@@ -255,49 +275,13 @@ void combat_explode(GameState *gs, float x, float y, float z, float radius, floa
                 if (b == BLOCK_AIR || b == BLOCK_BEDROCK || b == BLOCK_OBSIDIAN || block_is_fluid(b)) {
                     continue;
                 }
-                world_set_block(w, bx, by, bz, BLOCK_AIR, 0);
-                lighting_update_at(w, bx, by, bz);
-                fluids_schedule_around(w, bx, by, bz);
+                remove_destroyed_block(gs, bx, by, bz, b);
             }
         }
     }
 
-    float dmg_radius = radius * 1.6f;
-    for (int i = 0; i < MAX_MOBS; i++) {
-        Mob *m = &gs->mobs[i];
-        if (!m->active) continue;
-        float dx = m->x - x;
-        float dy = (m->y + m->height * 0.5f) - y;
-        float dz = m->z - z;
-        float d = sqrtf(dx * dx + dy * dy + dz * dz);
-        if (d < dmg_radius) {
-            float falloff = 1.0f - (d / dmg_radius);
-            float inv = (d > 0.05f) ? (1.0f / d) : 1.0f;
-            combat_damage_mob(gs, i, max_damage * falloff,
-                              dx * inv * 8.0f * falloff,
-                              5.0f * falloff,
-                              dz * inv * 8.0f * falloff);
-        }
-    }
-
-    Player *p = &gs->player;
-    if (!p->dead && gs->mode == GAMEMODE_SURVIVAL) {
-        float dx = p->x - x;
-        float dy = (p->y + p->eye_height * 0.5f) - y;
-        float dz = p->z - z;
-        float d = sqrtf(dx * dx + dy * dy + dz * dz);
-        if (d < dmg_radius) {
-            float falloff = 1.0f - (d / dmg_radius);
-            float inv = (d > 0.05f) ? (1.0f / d) : 1.0f;
-            player_damage(gs, max_damage * falloff,
-                          dx * inv * 9.0f * falloff,
-                          6.0f * falloff,
-                          dz * inv * 9.0f * falloff);
-        }
-    }
-
     particles_spawn_burst(gs->particles, x, y, z, 240, 210, 140, 24);
-    audio_play(SFX_EXPLODE, 1.0f);
+    audio_play(SFX_EXPLODE, gs->settings.sfx_volume);
 }
 
 void projectiles_update(GameState *gs, float dt) {
@@ -313,7 +297,7 @@ void projectiles_update(GameState *gs, float dt) {
         if (!pr->active) continue;
 
         pr->life -= dt;
-        if (pr->life <= 0.0f) {
+        if (pr->life <= 0.0f || pr->y < 0.0f || (!pr->from_player && gs->difficulty == DIFF_PEACEFUL)) {
             pr->active = false;
             continue;
         }
@@ -333,34 +317,20 @@ void projectiles_update(GameState *gs, float dt) {
         if (seg_len < 1e-6f) continue;
         Vec3 seg_dir = vec3_scale(disp, 1.0f / seg_len);
 
-        /* Swept block collision along segment */
-        bool block_hit = false;
-        float t_block = seg_len;
-        int bsteps = (int)ceilf(seg_len * 5.0f);
-        if (bsteps < 1) bsteps = 1;
-        for (int s = 1; s <= bsteps; s++) {
-            float ts = seg_len * ((float)s / (float)bsteps);
-            Vec3 sp = vec3_add(old_pos, vec3_scale(seg_dir, ts));
-            if (block_is_solid(world_get_block(w, cz_floori(sp.x), cz_floori(sp.y), cz_floori(sp.z)))) {
-                block_hit = true;
-                t_block = ts;
-                break;
-            }
-        }
-
-        float max_t = block_hit ? t_block : seg_len;
+        RaycastHit wall = raycast_solid(w, old_pos, seg_dir, seg_len);
+        float max_t = wall.hit ? wall.dist : seg_len;
 
         /* Swept segment-vs-AABB entity hit detection */
         if (pr->from_player) {
             int best_idx = -1;
-            float best_t = max_t + 1.0f;
+            float best_t = wall.hit ? max_t : max_t + 1.0f;
             for (int m_idx = 0; m_idx < MAX_MOBS; m_idx++) {
                 Mob *m = &gs->mobs[m_idx];
                 if (!m->active) continue;
-                float hw = m->width * 0.5f + 0.15f;
+                float hw = m->width * 0.5f;
                 AABB mbox = {
-                    m->x - hw, m->y - 0.1f, m->z - hw,
-                    m->x + hw, m->y + m->height + 0.1f, m->z + hw
+                    m->x - hw, m->y, m->z - hw,
+                    m->x + hw, m->y + m->height, m->z + hw
                 };
                 float t_hit = 0.0f;
                 if (ray_aabb_hit(old_pos, seg_dir, mbox, max_t, &t_hit) && t_hit < best_t) {
@@ -378,11 +348,11 @@ void projectiles_update(GameState *gs, float dt) {
             }
         } else if (!p->dead && gs->mode == GAMEMODE_SURVIVAL) {
             AABB pbox = {
-                p->x - 0.40f, p->y, p->z - 0.40f,
-                p->x + 0.40f, p->y + 1.85f, p->z + 0.40f
+                p->x - 0.30f, p->y, p->z - 0.30f,
+                p->x + 0.30f, p->y + (p->sneaking || gs->input.down[ACT_L2] ? 1.5f : 1.8f), p->z + 0.30f
             };
             float t_hit = 0.0f;
-            if (ray_aabb_hit(old_pos, seg_dir, pbox, max_t, &t_hit)) {
+            if (ray_aabb_hit(old_pos, seg_dir, pbox, max_t, &t_hit) && (!wall.hit || t_hit < max_t)) {
                 float hlen = sqrtf(pr->vx * pr->vx + pr->vz * pr->vz);
                 if (hlen < 0.01f) hlen = 1.0f;
                 player_damage(gs, pr->damage,
@@ -392,8 +362,8 @@ void projectiles_update(GameState *gs, float dt) {
             }
         }
 
-        if (block_hit) {
-            Vec3 hp = vec3_add(old_pos, vec3_scale(seg_dir, t_block));
+        if (wall.hit) {
+            Vec3 hp = vec3_add(old_pos, vec3_scale(seg_dir, wall.dist + 0.001f));
             pr->x = hp.x;
             pr->y = hp.y;
             pr->z = hp.z;

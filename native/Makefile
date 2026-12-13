@@ -11,7 +11,7 @@ LDFLAGS ?=
 LDLIBS ?= -lSDL2 -lGLESv2 -lm -lpthread
 
 R36S_CC := ../tools/r36s-cc.sh
-R36S_CFLAGS := -std=c11 -O3 -ffast-math -Wall -Wextra -Wno-unused-parameter -Isrc
+R36S_CFLAGS := -std=c11 -O3 -ffast-math -Wall -Wextra -Wno-unused-parameter -Isrc -DCZ_PLATFORM_R36S
 R36S_LDLIBS := -lSDL2 -lGLESv2 -lm -lpthread
 
 ZIG_CC ?= $(HOME)/.local/bin/python-zig cc
@@ -28,6 +28,7 @@ UNKERNEL_BUILD_DIR ?= build/unkernel
 
 COMMON_SRCS := \
 	src/main.c \
+	src/session.c \
 	src/world/blocks.c \
 	src/world/chunk.c \
 	src/world/worldgen.c \
@@ -66,6 +67,12 @@ UNKERNEL_SRCS := \
 OBJS := $(patsubst src/%.c,$(BUILD_DIR)/%.o,$(SRCS))
 R36S_OBJS := $(patsubst src/%.c,$(R36S_BUILD_DIR)/%.o,$(SRCS))
 UNKERNEL_OBJS := $(patsubst src/%.c,$(UNKERNEL_BUILD_DIR)/%.o,$(UNKERNEL_SRCS))
+-include $(OBJS:.o=.d) $(R36S_OBJS:.o=.d) $(UNKERNEL_OBJS:.o=.d)
+.DEFAULT_GOAL := all
+
+# Rebuild objects from older checkouts without dependency files, and refresh
+# all translation units when changing compiler options or target definitions.
+$(OBJS) $(R36S_OBJS) $(UNKERNEL_OBJS): Makefile
 
 .PHONY: all host r36s unkernel test bench clean
 
@@ -78,7 +85,7 @@ $(TARGET): $(OBJS)
 
 $(BUILD_DIR)/%.o: src/%.c
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -c $< -o $@
+	$(CC) $(CFLAGS) -MMD -MP -c $< -o $@
 
 r36s: $(R36S_TARGET)
 
@@ -87,7 +94,7 @@ $(R36S_TARGET): $(R36S_OBJS)
 
 $(R36S_BUILD_DIR)/%.o: src/%.c
 	@mkdir -p $(dir $@)
-	$(R36S_CC) $(R36S_CFLAGS) -c $< -o $@
+	$(R36S_CC) $(R36S_CFLAGS) -MMD -MP -c $< -o $@
 
 unkernel: $(UNKERNEL_TARGET)
 
@@ -96,7 +103,7 @@ $(UNKERNEL_TARGET): $(UNKERNEL_OBJS)
 
 $(UNKERNEL_BUILD_DIR)/%.o: src/%.c
 	@mkdir -p $(dir $@)
-	$(ZIG_CC) $(UNKERNEL_CFLAGS) -c $< -o $@
+	$(ZIG_CC) $(UNKERNEL_CFLAGS) -MMD -MP -c $< -o $@
 
 WORLD_SRCS := \
 	src/world/blocks.c \
@@ -117,24 +124,27 @@ CORE_SIM_SRCS := \
 	src/mobs/mob_ai.c \
 	src/mobs/combat.c
 
+TEST_HEADERS := $(wildcard src/core/*.h src/mobs/*.h src/render/*.h)
+build/invariants_verify build/prop_tests build/bench: $(TEST_HEADERS) Makefile
+
 test: build/invariants_verify build/prop_tests
 	./build/invariants_verify
 	./build/prop_tests
 
 build/invariants_verify: tests/invariants_verify.c $(CORE_SIM_SRCS)
 	@mkdir -p build
-	$(CC) $(CFLAGS) -o $@ $^ -lm -lpthread
+	$(CC) $(CFLAGS) -o $@ $(filter %.c,$^) -lm -lpthread
 
-build/prop_tests: tests/prop_tests.c $(CORE_SIM_SRCS) src/render/atlas.c src/render/entity_render.c src/ui_io/input.c src/ui_io/font.c src/ui_io/autodemo.c
+build/prop_tests: tests/prop_tests.c src/session.c $(CORE_SIM_SRCS) src/render/atlas.c src/render/entity_render.c src/ui_io/input.c src/ui_io/font.c src/ui_io/autodemo.c
 	@mkdir -p build
-	$(CC) $(CFLAGS) -o $@ $^ -lSDL2 -lm -lpthread
+	$(CC) $(CFLAGS) -o $@ $(filter %.c,$^) -lSDL2 -lm -lpthread
 
 bench: build/bench
 	./build/bench
 
 build/bench: tests/bench.c $(WORLD_SRCS) src/gameplay/raycast.c
 	@mkdir -p build
-	$(CC) -std=c11 -O3 -ffast-math -Wall -Wextra -Wno-unused-parameter -Isrc -o $@ $^ -lm -lpthread
+	$(CC) -std=c11 -O3 -ffast-math -ffunction-sections -Wl,--gc-sections -Wall -Wextra -Wno-unused-parameter -Isrc -o $@ $(filter %.c,$^) -lm -lpthread
 
 clean:
 	rm -rf build $(TARGET) $(R36S_TARGET) $(UNKERNEL_TARGET)

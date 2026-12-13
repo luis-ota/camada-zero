@@ -94,7 +94,17 @@ static const CraftingRecipe g_recipes[] = {
     {"Diamond Helmet",     ITEM_DIAMOND_HELMET,        1, true,  1, {{ITEM_DIAMOND, 5}}},
     {"Diamond Chestplate", ITEM_DIAMOND_CHESTPLATE,    1, true,  1, {{ITEM_DIAMOND, 8}}},
     {"Diamond Leggings",   ITEM_DIAMOND_LEGGINGS,      1, true,  1, {{ITEM_DIAMOND, 7}}},
-    {"Diamond Boots",      ITEM_DIAMOND_BOOTS,         1, true,  1, {{ITEM_DIAMOND, 4}}}
+    {"Diamond Boots",      ITEM_DIAMOND_BOOTS,         1, true,  1, {{ITEM_DIAMOND, 4}}},
+
+    /* Keep the original recipe indices stable. */
+    {"Table (Birch)",    (ItemId)BLOCK_CRAFTING_TABLE, 1, false, 1, {{(ItemId)BLOCK_BIRCH_PLANKS, 4}}},
+    {"Table (Spruce)",   (ItemId)BLOCK_CRAFTING_TABLE, 1, false, 1, {{(ItemId)BLOCK_SPRUCE_PLANKS, 4}}},
+    {"Chest (Birch)",    (ItemId)BLOCK_CHEST,          1, true,  1, {{(ItemId)BLOCK_BIRCH_PLANKS, 8}}},
+    {"Chest (Spruce)",   (ItemId)BLOCK_CHEST,          1, true,  1, {{(ItemId)BLOCK_SPRUCE_PLANKS, 8}}},
+    {"Door (Birch)",     (ItemId)BLOCK_DOOR,           3, true,  1, {{(ItemId)BLOCK_BIRCH_PLANKS, 6}}},
+    {"Door (Spruce)",    (ItemId)BLOCK_DOOR,           3, true,  1, {{(ItemId)BLOCK_SPRUCE_PLANKS, 6}}},
+    {"Bed (Birch)",      (ItemId)BLOCK_BED,            1, true,  2, {{(ItemId)BLOCK_WOOL_WHITE, 3}, {(ItemId)BLOCK_BIRCH_PLANKS, 3}}},
+    {"Bed (Spruce)",     (ItemId)BLOCK_BED,            1, true,  2, {{(ItemId)BLOCK_WOOL_WHITE, 3}, {(ItemId)BLOCK_SPRUCE_PLANKS, 3}}}
 };
 
 static const int g_recipe_count = (int)(sizeof(g_recipes) / sizeof(g_recipes[0]));
@@ -112,25 +122,28 @@ const CraftingRecipe *crafting_get_recipe(int index) {
     return &g_recipes[index];
 }
 
-bool crafting_can_craft(const Inventory *inv, const CraftingRecipe *r, bool at_table) {
-    if (!inv || !r) return false;
+static bool prepare_craft(const Inventory *inv, const CraftingRecipe *r, bool at_table,
+                          Inventory *next) {
+    if (!inv || !r || !r->num_ingredients || r->num_ingredients > MAX_RECIPE_INGREDIENTS)
+        return false;
     if (r->requires_table && !at_table) return false;
 
+    /* Ingredients may free slots needed for the output (e.g. three doors). */
+    *next = *inv;
     for (uint8_t i = 0; i < r->num_ingredients; i++) {
-        if (inventory_count_item(inv, r->ingredients[i].item) < (int)r->ingredients[i].count) {
-            return false;
-        }
+        if (!inventory_remove_item(next, r->ingredients[i].item, r->ingredients[i].count)) return false;
     }
-    return true;
+    return inventory_add_item(next, r->output_item, r->output_count, 0);
+}
+
+bool crafting_can_craft(const Inventory *inv, const CraftingRecipe *r, bool at_table) {
+    Inventory next;
+    return prepare_craft(inv, r, at_table, &next);
 }
 
 bool crafting_execute(Inventory *inv, const CraftingRecipe *r, bool at_table) {
-    if (!crafting_can_craft(inv, r, at_table)) return false;
-
-    for (uint8_t i = 0; i < r->num_ingredients; i++) {
-        inventory_remove_item(inv, r->ingredients[i].item, r->ingredients[i].count);
-    }
-
-    inventory_add_item(inv, r->output_item, r->output_count, 0);
+    Inventory next;
+    if (!prepare_craft(inv, r, at_table, &next)) return false;
+    *inv = next;
     return true;
 }

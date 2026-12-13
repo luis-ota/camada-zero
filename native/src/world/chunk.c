@@ -5,13 +5,15 @@
 #include <string.h>
 #include <stdio.h>
 
-extern bool world_save_chunk_disk(World *w, Chunk *c);
-
-#define JOB_QUEUE_CAP 256
+/* Headless targets link the world without a renderer. */
+extern void mesher_free_chunk_data(Chunk *c) __attribute__((weak));
+extern void lighting_sync_edges(World *w, Chunk *c, bool removing);
+extern void fluids_resume_chunk(World *w, Chunk *c, bool restored);
 
 typedef struct {
     int32_t cx;
     int32_t cz;
+    unsigned epoch;
 } ChunkJob;
 
 typedef struct {
@@ -23,17 +25,22 @@ typedef struct {
     bool worker_started;
     bool quit;
 
-    ChunkJob pending[JOB_QUEUE_CAP];
+    ChunkJob pending[WORLD_MAX_CHUNKS];
     int pend_head;
     int pend_tail;
 
-    Chunk *done[JOB_QUEUE_CAP];
+    Chunk *done[WORLD_MAX_CHUNKS];
     int done_head;
     int done_tail;
 
-    /* Track in-flight coordinates to avoid duplicate jobs */
-    ChunkJob inflight[JOB_QUEUE_CAP];
-    int inflight_count;
+    unsigned epoch;
+    bool retry;
+    int retry_delay;
+    bool streaming;
+    /* Spill only during large cascades, never grow the hot ring. */
+    uint8_t *deferred[WORLD_MAX_CHUNKS];
+    int deferred_count;
+    int deferred_slot;
 } WorldExt;
 
 static inline int chunk_slot(int32_t cx, int32_t cz) {
@@ -42,21 +49,50 @@ static inline int chunk_slot(int32_t cx, int32_t cz) {
     return sz * WORLD_CHUNK_GRID + sx;
 }
 
-static bool is_inflight_locked(const WorldExt *we, int32_t cx, int32_t cz) {
-    for (int i = 0; i < we->inflight_count; i++) {
-        if (we->inflight[i].cx == cx && we->inflight[i].cz == cz) return true;
+void world_defer_fluid(World *w, int32_t x, int y, int32_t z) {
+    WorldExt *we = (WorldExt *)w;
+    int slot = chunk_slot(cz_div_floor(x, CHUNK_W), cz_div_floor(z, CHUNK_D));
+    if (!we->deferred[slot]) {
+        we->deferred[slot] = calloc(CHUNK_VOLUME / 8, 1);
+        if (!we->deferred[slot]) return;
+        we->deferred_count++;
     }
-    return false;
+    int i = chunk_idx(cz_mod_pos(x, CHUNK_W), y, cz_mod_pos(z, CHUNK_D));
+    we->deferred[slot][i >> 3] |= (uint8_t)(1u << (i & 7));
 }
 
-static void remove_inflight_locked(WorldExt *we, int32_t cx, int32_t cz) {
-    for (int i = 0; i < we->inflight_count; i++) {
-        if (we->inflight[i].cx == cx && we->inflight[i].cz == cz) {
-            we->inflight[i] = we->inflight[we->inflight_count - 1];
-            we->inflight_count--;
-            return;
+void world_refill_fluids(World *w) {
+    WorldExt *we = (WorldExt *)w;
+    int budget = 64;
+    while (we->deferred_count && budget > 0) {
+        int slot = we->deferred_slot;
+        we->deferred_slot = (slot + 1) % WORLD_MAX_CHUNKS;
+        uint8_t *bits = we->deferred[slot];
+        if (!bits) continue;
+        Chunk *c = w->chunks[slot];
+        for (int b = 0; b < CHUNK_VOLUME / 8; b++) {
+            if (!bits[b]) continue;
+            for (int k = 0; k < 8; k++) {
+                if (!(bits[b] & (1u << k))) continue;
+                int next = (w->fluid_tail + 1) & 2047;
+                if (next == w->fluid_head || budget == 0) return;
+                int i = b * 8 + k;
+                bits[b] &= (uint8_t)~(1u << k);
+                w->fluid_queue[w->fluid_tail] = (IVec3){
+                    c->cx * CHUNK_W + (i & 15), i >> 8, c->cz * CHUNK_D + ((i >> 4) & 15)};
+                w->fluid_tail = next;
+                budget--;
+            }
         }
+        free(bits);
+        we->deferred[slot] = NULL;
+        we->deferred_count--;
     }
+}
+
+static void release_chunk(Chunk *c) {
+    if (c && c->render_data && mesher_free_chunk_data) mesher_free_chunk_data(c);
+    free(c);
 }
 
 static void *chunk_worker_main(void *arg) {
@@ -70,30 +106,21 @@ static void *chunk_worker_main(void *arg) {
             pthread_mutex_unlock(&we->mtx);
             break;
         }
-        ChunkJob job = we->pending[we->pend_head];
-        we->pend_head = (we->pend_head + 1) % JOB_QUEUE_CAP;
+        ChunkJob job = we->pending[we->pend_head++];
         pthread_mutex_unlock(&we->mtx);
 
         Chunk *c = (Chunk *)calloc(1, sizeof(Chunk));
         if (c) {
             c->cx = job.cx;
             c->cz = job.cz;
-            /* Note: disk load is checked on main thread or here; only worldgen here */
             worldgen_generate_chunk(&we->pub, c);
             lighting_compute_chunk(&we->pub, c);
         }
 
         pthread_mutex_lock(&we->mtx);
-        remove_inflight_locked(we, job.cx, job.cz);
-        if (c) {
-            int next_tail = (we->done_tail + 1) % JOB_QUEUE_CAP;
-            if (next_tail != we->done_head) {
-                we->done[we->done_tail] = c;
-                we->done_tail = next_tail;
-            } else {
-                free(c);
-            }
-        }
+        if (job.epoch != we->epoch) free(c);
+        else if (c) we->done[we->done_tail++] = c;
+        else we->retry = true;
         pthread_mutex_unlock(&we->mtx);
     }
     return NULL;
@@ -111,8 +138,15 @@ World *world_create(uint32_t seed, const char *save_dir) {
         snprintf(we->pub.save_dir, sizeof(we->pub.save_dir), "%s", save_dir);
     }
 
-    pthread_mutex_init(&we->mtx, NULL);
-    pthread_cond_init(&we->cond, NULL);
+    if (pthread_mutex_init(&we->mtx, NULL) != 0) {
+        free(we);
+        return NULL;
+    }
+    if (pthread_cond_init(&we->cond, NULL) != 0) {
+        pthread_mutex_destroy(&we->mtx);
+        free(we);
+        return NULL;
+    }
     if (pthread_create(&we->worker, NULL, chunk_worker_main, we) == 0) {
         we->worker_started = true;
     }
@@ -133,12 +167,12 @@ void world_destroy(World *w) {
     }
 
     while (we->done_head != we->done_tail) {
-        free(we->done[we->done_head]);
-        we->done_head = (we->done_head + 1) % JOB_QUEUE_CAP;
+        free(we->done[we->done_head++]);
     }
 
     for (int i = 0; i < WORLD_MAX_CHUNKS; i++) {
-        free(w->chunks[i]);
+        free(we->deferred[i]);
+        release_chunk(w->chunks[i]);
         w->chunks[i] = NULL;
     }
 
@@ -210,18 +244,36 @@ static void populate_structure_chests(World *w, const Chunk *c) {
     }
 }
 
-static void install_chunk(World *w, Chunk *c) {
-    int slot = chunk_slot(c->cx, c->cz);
-    Chunk *old = w->chunks[slot];
-    if (old && old != c) {
-        if (old->loaded && old->modified && w->save_dir[0]) {
-            world_save_chunk_disk(w, old);
-        }
-        free(old);
+static bool belongs_to(const BlockEntity *be, const Chunk *c) {
+    return be->active && cz_div_floor(be->x, CHUNK_W) == c->cx &&
+           cz_div_floor(be->z, CHUNK_D) == c->cz;
+}
+
+static bool evict_chunk(World *w, int slot) {
+    Chunk *c = w->chunks[slot];
+    if (w->save_dir[0] && world_chunk_needs_save(w, c) && !world_save_chunk_disk(w, c)) return false;
+    for (int i = 0; i < MAX_BLOCK_ENTITIES; i++) {
+        if (belongs_to(&w->block_entities[i], c)) w->block_entities[i].active = false;
     }
+    w->chunks[slot] = NULL;
+    WorldExt *we = (WorldExt *)w;
+    if (we->deferred[slot]) {
+        free(we->deferred[slot]);
+        we->deferred[slot] = NULL;
+        we->deferred_count--;
+    }
+    lighting_sync_edges(w, c, true);
+    mark_neighbors_dirty(w, c->cx, c->cz);
+    release_chunk(c);
+    return true;
+}
+
+static void install_chunk(World *w, Chunk *c, bool restored) {
     c->loaded = true;
-    w->chunks[slot] = c;
-    populate_structure_chests(w, c);
+    w->chunks[chunk_slot(c->cx, c->cz)] = c;
+    if (!restored) populate_structure_chests(w, c);
+    lighting_sync_edges(w, c, false);
+    fluids_resume_chunk(w, c, restored);
     mark_neighbors_dirty(w, c->cx, c->cz);
 }
 
@@ -233,83 +285,86 @@ void world_update_streaming(World *w, float player_x, float player_z, int render
     int32_t pcx = cz_div_floor(cz_floori(player_x), CHUNK_W);
     int32_t pcz = cz_div_floor(cz_floori(player_z), CHUNK_D);
 
+    bool changed = !we->streaming || w->center_cx != pcx || w->center_cz != pcz || w->load_radius != r;
+    Chunk *ready[WORLD_MAX_CHUNKS];
+    int count = 0;
+    pthread_mutex_lock(&we->mtx);
+    if (we->retry && --we->retry_delay <= 0) changed = true;
+    while (we->done_head < we->done_tail && (changed || count < 4)) {
+        ready[count++] = we->done[we->done_head++];
+    }
+    if (changed) {
+        /* One batch per window, one job per slot. Reject late completions after a teleport. */
+        we->epoch++;
+        we->pend_head = we->pend_tail = we->done_head = we->done_tail = 0;
+        we->retry = false;
+    }
+    pthread_mutex_unlock(&we->mtx);
+
     w->center_cx = pcx;
     w->center_cz = pcz;
     w->load_radius = r;
-
-    /* 1. Drain completed chunks from background worker */
-    for (;;) {
-        pthread_mutex_lock(&we->mtx);
-        if (we->done_head == we->done_tail) {
-            pthread_mutex_unlock(&we->mtx);
-            break;
-        }
-        Chunk *c = we->done[we->done_head];
-        we->done_head = (we->done_head + 1) % JOB_QUEUE_CAP;
-        pthread_mutex_unlock(&we->mtx);
-
-        if (!c) continue;
-        if (abs(c->cx - pcx) <= r && abs(c->cz - pcz) <= r) {
-            install_chunk(w, c);
-        } else {
-            free(c);
+    we->streaming = true;
+    bool retry = false;
+    if (changed) {
+        for (int i = 0; i < WORLD_MAX_CHUNKS; i++) {
+            Chunk *c = w->chunks[i];
+            if (c && (abs(c->cx - pcx) > r || abs(c->cz - pcz) > r)) {
+                if (!evict_chunk(w, i)) retry = true;
+            }
         }
     }
+    for (int i = 0; i < count; i++) {
+        Chunk *c = ready[i];
+        if (abs(c->cx - pcx) <= r && abs(c->cz - pcz) <= r && !w->chunks[chunk_slot(c->cx, c->cz)])
+            install_chunk(w, c, false);
+        else free(c);
+    }
+    if (!changed) return;
 
-    /* 2. Check missing chunks in active window */
-    bool first_load = (w->tick_count == 0);
-    for (int32_t dz = -r; dz <= r; dz++) {
-        for (int32_t dx = -r; dx <= r; dx++) {
-            int32_t cx = pcx + dx;
-            int32_t cz = pcz + dz;
-            int slot = chunk_slot(cx, cz);
-            Chunk *cur = w->chunks[slot];
-            if (cur && cur->loaded && cur->cx == cx && cur->cz == cz) {
-                continue;
-            }
-
-            /* Try loading from disk synchronously if a save exists */
-            if (w->save_dir[0]) {
-                Chunk *disk_c = (Chunk *)calloc(1, sizeof(Chunk));
-                if (disk_c) {
-                    disk_c->cx = cx;
-                    disk_c->cz = cz;
-                    if (world_load_chunk_disk(w, disk_c)) {
-                        lighting_compute_chunk(w, disk_c);
-                        install_chunk(w, disk_c);
+    /* Publish only after the main thread has finished probing saves (which own entities). */
+    int jobs = 0;
+    Chunk *scratch = NULL;
+    for (int ring = 0; ring <= r; ring++) {
+        for (int dz = -ring; dz <= ring; dz++) {
+            for (int dx = -ring; dx <= ring; dx++) {
+                if (abs(dx) != ring && abs(dz) != ring) continue;
+                int32_t cx = pcx + dx, cz = pcz + dz;
+                if (w->chunks[chunk_slot(cx, cz)]) continue;
+                bool immediate = ring <= 1 || !we->worker_started;
+                if (immediate || w->save_dir[0]) {
+                    if (!scratch) scratch = calloc(1, sizeof(*scratch));
+                    if (!scratch) { retry = true; continue; }
+                    scratch->cx = cx;
+                    scratch->cz = cz;
+                    WorldChunkLoadResult result = w->save_dir[0] ?
+                        world_try_load_chunk_disk(w, scratch) : WORLD_CHUNK_MISSING;
+                    if (result == WORLD_CHUNK_ERROR) {
+                        free(scratch);
+                        scratch = NULL;
+                        retry = true;
                         continue;
                     }
-                    free(disk_c);
+                    bool restored = result == WORLD_CHUNK_LOADED;
+                    if (restored || immediate) {
+                        if (!restored) worldgen_generate_chunk(w, scratch);
+                        lighting_compute_chunk(w, scratch);
+                        install_chunk(w, scratch, restored);
+                        scratch = NULL;
+                        continue;
+                    }
                 }
+                we->pending[jobs++] = (ChunkJob){cx, cz, we->epoch};
             }
-
-            /* Generate immediate 3x3 around player synchronously on first frame */
-            if ((first_load && abs(dx) <= 1 && abs(dz) <= 1) || !we->worker_started) {
-                Chunk *sync_c = (Chunk *)calloc(1, sizeof(Chunk));
-                if (sync_c) {
-                    sync_c->cx = cx;
-                    sync_c->cz = cz;
-                    worldgen_generate_chunk(w, sync_c);
-                    lighting_compute_chunk(w, sync_c);
-                    install_chunk(w, sync_c);
-                }
-                continue;
-            }
-
-            /* Queue to background worker thread */
-            pthread_mutex_lock(&we->mtx);
-            if (!is_inflight_locked(we, cx, cz) && we->inflight_count < JOB_QUEUE_CAP) {
-                int next_tail = (we->pend_tail + 1) % JOB_QUEUE_CAP;
-                if (next_tail != we->pend_head) {
-                    we->pending[we->pend_tail] = (ChunkJob){cx, cz};
-                    we->pend_tail = next_tail;
-                    we->inflight[we->inflight_count++] = (ChunkJob){cx, cz};
-                    pthread_cond_signal(&we->cond);
-                }
-            }
-            pthread_mutex_unlock(&we->mtx);
         }
     }
+    free(scratch);
+    pthread_mutex_lock(&we->mtx);
+    we->retry = retry;
+    we->retry_delay = 60;
+    we->pend_tail = jobs;
+    if (jobs) pthread_cond_signal(&we->cond);
+    pthread_mutex_unlock(&we->mtx);
 }
 
 Chunk *world_get_chunk(World *w, int32_t cx, int32_t cz) {
@@ -319,7 +374,7 @@ Chunk *world_get_chunk(World *w, int32_t cx, int32_t cz) {
     return NULL;
 }
 
-static const Chunk *world_get_chunk_const(const World *w, int32_t cx, int32_t cz) {
+const Chunk *world_get_chunk_const(const World *w, int32_t cx, int32_t cz) {
     if (!w) return NULL;
     const Chunk *c = w->chunks[chunk_slot(cx, cz)];
     if (c && c->loaded && c->cx == cx && c->cz == cz) return c;
@@ -377,7 +432,7 @@ int32_t world_get_surface_y(const World *w, int32_t x, int32_t z) {
     if (!c) return SEA_LEVEL;
     int lx = cz_mod_pos(x, CHUNK_W);
     int lz = cz_mod_pos(z, CHUNK_D);
-    for (int y = CHUNK_H - 1; y >= 0; y--) {
+    for (int y = c->max_y; y >= 0; y--) {
         BlockId id = (BlockId)c->blocks[chunk_idx(lx, y, lz)];
         if (id != BLOCK_AIR && !block_is_fluid(id)) {
             return y;
@@ -421,7 +476,9 @@ void world_set_block(World *w, int32_t x, int32_t y, int32_t z, BlockId id, uint
     int lz = cz_mod_pos(z, CHUNK_D);
     int idx = chunk_idx(lx, y, lz);
 
-    if (c->blocks[idx] == (uint8_t)id && c->meta[idx] == meta) return;
+    if ((unsigned)id >= BLOCK_COUNT) return;
+    BlockId old = (BlockId)c->blocks[idx];
+    if (old == id && c->meta[idx] == meta) return;
 
     c->blocks[idx] = (uint8_t)id;
     c->meta[idx] = meta;
@@ -445,10 +502,21 @@ void world_set_block(World *w, int32_t x, int32_t y, int32_t z, BlockId id, uint
             if (!empty) break;
         }
         c->section_empty[sec] = empty ? 1 : 0;
+        if (y == c->max_y) {
+            while (c->max_y > 0) {
+                int i = 0;
+                const uint8_t *row = &c->blocks[c->max_y << 8];
+                while (i < 256 && row[i] == BLOCK_AIR) i++;
+                if (i < 256) break;
+                c->max_y--;
+            }
+        }
     }
 
     mark_section_dirty_and_neighbors(w, c, cx, cz, lx, y, lz);
-    lighting_update_at(w, x, y, z);
+    const BlockDef *before = block_get_def(old), *after = block_get_def(id);
+    if (before->light_opacity != after->light_opacity || before->light_emit != after->light_emit)
+        lighting_update_at(w, x, y, z);
     fluids_schedule_around(w, x, y, z);
 }
 
@@ -484,6 +552,7 @@ BlockEntity *world_create_block_entity(World *w, BlockEntityType type, int32_t x
     if (!w || type == BE_NONE) return NULL;
     BlockEntity *existing = world_get_block_entity(w, x, y, z);
     if (existing) {
+        if (existing->type == type) return existing;
         memset(existing, 0, sizeof(*existing));
         existing->type = type;
         existing->x = x;
@@ -510,6 +579,8 @@ BlockEntity *world_create_block_entity(World *w, BlockEntityType type, int32_t x
 void world_remove_block_entity(World *w, int32_t x, int32_t y, int32_t z) {
     BlockEntity *be = world_get_block_entity(w, x, y, z);
     if (be) {
+        Chunk *c = world_get_chunk(w, cz_div_floor(x, CHUNK_W), cz_div_floor(z, CHUNK_D));
+        if (c) c->modified = true;
         be->active = false;
         be->type = BE_NONE;
     }

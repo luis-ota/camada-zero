@@ -529,6 +529,27 @@ void atlas_generate_rgba(uint8_t *out_rgba) {
     paint_stone(out_rgba, 72, 172, 168);
     paint_stone(out_rgba, 73, 173, 134);
 
+    /* Keep tile 63 for the inventory. The two world panels share one frame. */
+    for (int tile = 74; tile <= 75; tile++) {
+        paint_planks(out_rgba, tile, 163, 156, 112, 62);
+        for (int y = 0; y < 16; y++) {
+            for (int x = 0; x < 16; x++) {
+                if (x < 2 || x > 13 || (tile == 74 ? y >= 14 : y < 2))
+                    set_px(out_rgba, tile, x, y, 113, 74, 38, 255);
+                else if (tile == 75 && x >= 3 && x <= 12 && y >= 3 && y <= 12) {
+                    if (x == 7 || x == 8 || y == 7 || y == 8)
+                        set_px(out_rgba, tile, x, y, 113, 74, 38, 255);
+                    else
+                        set_px(out_rgba, tile, x, y, 0, 0, 0, 0);
+                }
+            }
+        }
+    }
+    set_px(out_rgba, 74, 12, 1, 244, 199, 87, 255);
+    set_px(out_rgba, 74, 13, 1, 192, 139, 54, 255);
+    set_px(out_rgba, 74, 12, 2, 83, 55, 28, 255);
+    set_px(out_rgba, 74, 13, 2, 83, 55, 28, 255);
+
     /* 80..89: Breaking Crack Stages 0..9 */
     for (int stage = 0; stage < 10; stage++) {
         for (int l = 0; l < 2 + stage * 2; l++) {

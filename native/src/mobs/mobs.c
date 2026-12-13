@@ -1,5 +1,5 @@
 #include "core/mobs_api.h"
-#include "core/game.h"
+#include "mobs/collision.h"
 #include <math.h>
 #include <string.h>
 
@@ -105,7 +105,8 @@ int mobs_spawn(GameState *gs, MobType type, float x, float y, float z) {
 static bool mob_space_clear(const World *w, int32_t x, int32_t y, int32_t z, int height_blocks) {
     if (y <= 1 || y + height_blocks >= CHUNK_H - 1) return false;
     BlockId floor_b = world_get_block(w, x, y - 1, z);
-    if (!block_is_solid(floor_b) || block_is_fluid(floor_b)) return false;
+    if (!block_is_solid(floor_b) || floor_b == BLOCK_CACTUS || floor_b == BLOCK_DOOR ||
+        block_bounds(floor_b, x, y - 1, z).max_y < y) return false;
 
     for (int dy = 0; dy < height_blocks; dy++) {
         BlockId b = world_get_block(w, x, y + dy, z);
@@ -183,6 +184,9 @@ static void mobs_try_natural_spawn(GameState *gs, int passive_count, int hostile
                 MOB_ZOMBIE, MOB_SKELETON, MOB_CREEPER, MOB_SPIDER
             };
             MobType t = hostile_types[mob_rand_range(0, 3)];
+            /* A spider extends into the eight cells around its spawn column. */
+            if (t == MOB_SPIDER && world_aabb_collides(w, (AABB){
+                    sx - 0.2f, sy, sz - 0.2f, sx + 1.2f, sy + 0.92f, sz + 1.2f})) return;
             mobs_spawn(gs, t, (float)sx + 0.5f, (float)sy + 0.02f, (float)sz + 0.5f);
         }
     }

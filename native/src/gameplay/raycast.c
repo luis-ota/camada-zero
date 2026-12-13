@@ -1,9 +1,13 @@
 #include "core/gameplay_api.h"
-#include "core/game.h"
+#include "mobs/collision.h"
 #include <math.h>
 #include <stdlib.h>
 
-static RaycastHit raycast_internal(const World *w, Vec3 origin, Vec3 dir, float max_dist, bool hit_fluids) {
+typedef enum { PICK_BLOCK, PICK_FLUID, SOLID_ONLY } RayMode;
+
+static bool ray_aabb_intersect(Vec3 orig, Vec3 dir, AABB box, float max_dist, float *out_t, int *face);
+
+static RaycastHit raycast_internal(const World *w, Vec3 origin, Vec3 dir, float max_dist, RayMode mode) {
     RaycastHit res = {0};
     if (!w || max_dist <= 0.0f) return res;
 
@@ -31,11 +35,26 @@ static RaycastHit raycast_internal(const World *w, Vec3 origin, Vec3 dir, float 
 
     int32_t nx = 0, ny = 0, nz = 0;
     float t = 0.0f;
+    /* Resolve the streaming slot only when crossing a chunk boundary. */
+    int lx = cz_mod_pos(bx, CHUNK_W), lz = cz_mod_pos(bz, CHUNK_D);
+    int cx = cz_div_floor(bx, CHUNK_W), cz = cz_div_floor(bz, CHUNK_D);
+    const Chunk *chunk = world_get_chunk_const(w, cx, cz);
 
     while (t <= max_dist) {
-        if (by >= 0 && by < CHUNK_H) {
-            BlockId blk = world_get_block(w, bx, by, bz);
-            if (blk != BLOCK_AIR && (hit_fluids || !block_is_fluid(blk))) {
+        if (chunk && (unsigned)by < CHUNK_H) {
+            BlockId blk = (BlockId)chunk->blocks[chunk_idx(lx, by, lz)];
+            if (blk != BLOCK_AIR && (mode == SOLID_ONLY ? blocks_motion(w, blk, bx, by, bz)
+                                      : mode == PICK_FLUID || !block_is_fluid(blk))) {
+                BlockRenderShape shape = block_get_def(blk)->shape;
+                if (shape == RENDER_SHAPE_SLAB || shape == RENDER_SHAPE_BED ||
+                    shape == RENDER_SHAPE_SNOW_LAYER || shape == RENDER_SHAPE_CACTUS) {
+                    int face = -1;
+                    if (!ray_aabb_intersect(origin, (Vec3){dx, dy, dz}, block_bounds(blk, bx, by, bz),
+                                            max_dist, &t, &face)) goto advance;
+                    nx = face == 0 ? -step_x : 0;
+                    ny = face == 1 ? -step_y : 0;
+                    nz = face == 2 ? -step_z : 0;
+                }
                 res.hit = true;
                 res.bx = bx;
                 res.by = by;
@@ -49,10 +68,17 @@ static RaycastHit raycast_internal(const World *w, Vec3 origin, Vec3 dir, float 
             }
         }
 
+advance:
         if (t_max_x < t_max_y && t_max_x < t_max_z) {
             t = t_max_x;
             t_max_x += t_delta_x;
             bx += step_x;
+            lx += step_x;
+            if ((unsigned)lx >= CHUNK_W) {
+                lx -= step_x * CHUNK_W;
+                cx += step_x;
+                chunk = world_get_chunk_const(w, cx, cz);
+            }
             nx = -step_x;
             ny = 0;
             nz = 0;
@@ -67,6 +93,12 @@ static RaycastHit raycast_internal(const World *w, Vec3 origin, Vec3 dir, float 
             t = t_max_z;
             t_max_z += t_delta_z;
             bz += step_z;
+            lz += step_z;
+            if ((unsigned)lz >= CHUNK_D) {
+                lz -= step_z * CHUNK_D;
+                cz += step_z;
+                chunk = world_get_chunk_const(w, cx, cz);
+            }
             nx = 0;
             ny = 0;
             nz = -step_z;
@@ -77,7 +109,11 @@ static RaycastHit raycast_internal(const World *w, Vec3 origin, Vec3 dir, float 
 }
 
 RaycastHit raycast_world(const World *w, Vec3 origin, Vec3 dir, float max_dist) {
-    return raycast_internal(w, origin, dir, max_dist, false);
+    return raycast_internal(w, origin, dir, max_dist, PICK_BLOCK);
+}
+
+RaycastHit raycast_solid(const World *w, Vec3 origin, Vec3 dir, float reach) {
+    return raycast_internal(w, origin, dir, reach, SOLID_ONLY);
 }
 
 static uint8_t player_facing_dir(float yaw) {
@@ -123,7 +159,6 @@ static void drop_block_items(GameState *gs, int32_t bx, int32_t by, int32_t bz, 
                 if (be->data.furnace.output.id != ITEM_NONE)
                     dropped_items_spawn(gs, bx + 0.5f, by + 0.5f, bz + 0.5f, be->data.furnace.output);
             }
-            world_remove_block_entity(gs->world, bx, by, bz);
         }
     }
 
@@ -167,8 +202,9 @@ static bool has_solid_wall_neighbor(const World *w, int32_t x, int32_t y, int32_
            block_is_solid(world_get_block(w, x, y, z + 1));
 }
 
-static bool can_place_block_at(const World *w, BlockId place_blk, int32_t px, int32_t py, int32_t pz, int32_t hit_ny) {
+static bool can_place_block_at(World *w, BlockId place_blk, int32_t px, int32_t py, int32_t pz, int32_t hit_ny) {
     if (py < 0 || py >= CHUNK_H) return false;
+    if (!world_get_chunk(w, cz_div_floor(px, CHUNK_W), cz_div_floor(pz, CHUNK_D))) return false;
     BlockId existing = world_get_block(w, px, py, pz);
     if (existing != BLOCK_AIR && !block_get_def(existing)->replaceable) return false;
 
@@ -203,12 +239,13 @@ static bool can_place_block_at(const World *w, BlockId place_blk, int32_t px, in
             return !has_solid_wall_neighbor(w, px, py, pz);
 
         case BLOCK_BED:
-            return (py > 0 && block_is_solid(below));
-
         case BLOCK_DOOR: {
-            if (py <= 0 || !block_is_solid(below) || py + 1 >= CHUNK_H) return false;
+            if (py <= 0 || !block_is_solid(below) || below == BLOCK_DOOR || below == BLOCK_CACTUS ||
+                block_bounds(below, px, py - 1, pz).max_y < py || block_is_fluid(existing)) return false;
+            if (place_blk == BLOCK_BED) return true;
+            if (py + 1 >= CHUNK_H) return false;
             BlockId above = world_get_block(w, px, py + 1, pz);
-            return (above == BLOCK_AIR || block_get_def(above)->replaceable);
+            return above == BLOCK_AIR || (block_get_def(above)->replaceable && !block_is_fluid(above));
         }
 
         default:
@@ -235,7 +272,8 @@ static void check_break_unsupported_neighbors(GameState *gs, int32_t bx, int32_t
             lost_support = !has_solid_wall_neighbor(w, nx, ny, nz);
         } else if (i == 0 && (nb == BLOCK_FLOWER_RED || nb == BLOCK_FLOWER_YELLOW ||
                               nb == BLOCK_TALL_GRASS || nb == BLOCK_WHEAT ||
-                              nb == BLOCK_SUGAR_CANE || nb == BLOCK_CACTUS)) {
+                              nb == BLOCK_SUGAR_CANE || nb == BLOCK_CACTUS ||
+                              nb == BLOCK_BED || nb == BLOCK_DOOR)) {
             lost_support = true;
         }
 
@@ -243,9 +281,7 @@ static void check_break_unsupported_neighbors(GameState *gs, int32_t bx, int32_t
             if (gs->mode == GAMEMODE_SURVIVAL) {
                 drop_block_items(gs, nx, ny, nz, nb, ITEM_NONE);
             }
-            world_set_block(w, nx, ny, nz, BLOCK_AIR, 0);
-            lighting_update_at(w, nx, ny, nz);
-            fluids_schedule_around(w, nx, ny, nz);
+            remove_destroyed_block(gs, nx, ny, nz, nb);
         }
     }
 }
@@ -258,27 +294,36 @@ static void break_block_at(GameState *gs, int32_t bx, int32_t by, int32_t bz, Bl
         drop_block_items(gs, bx, by, bz, blk, held_id);
         inventory_damage_held_tool(&gs->player.inv);
         gs->player.exhaustion += 0.025f;
-    } else {
-        world_remove_block_entity(gs->world, bx, by, bz);
     }
+    remove_destroyed_block(gs, bx, by, bz, blk);
+}
 
+void remove_destroyed_block(GameState *gs, int32_t bx, int32_t by, int32_t bz, BlockId blk) {
+    if (blk == BLOCK_CHEST || blk == BLOCK_FURNACE || blk == BLOCK_FURNACE_LIT)
+        world_remove_block_entity(gs->world, bx, by, bz);
+    int32_t other_y = -1;
     /* Handle two-block-tall doors */
     if (blk == BLOCK_DOOR) {
         uint8_t meta = world_get_meta(gs->world, bx, by, bz);
-        int32_t other_y = (meta & 0x08) ? (by - 1) : (by + 1);
-        if (other_y >= 0 && other_y < CHUNK_H && world_get_block(gs->world, bx, other_y, bz) == BLOCK_DOOR) {
+        int32_t partner = (meta & 0x08) ? (by - 1) : (by + 1);
+        if (partner >= 0 && partner < CHUNK_H && world_get_block(gs->world, bx, partner, bz) == BLOCK_DOOR &&
+            ((world_get_meta(gs->world, bx, partner, bz) ^ meta) & 0x08)) {
+            other_y = partner;
             world_set_block(gs->world, bx, other_y, bz, BLOCK_AIR, 0);
             lighting_update_at(gs->world, bx, other_y, bz);
+            fluids_schedule_around(gs->world, bx, other_y, bz);
         }
     }
 
     world_set_block(gs->world, bx, by, bz, BLOCK_AIR, 0);
     lighting_update_at(gs->world, bx, by, bz);
     fluids_schedule_around(gs->world, bx, by, bz);
-    check_break_unsupported_neighbors(gs, bx, by, bz);
+    if (block_is_solid(blk) || blk == BLOCK_SUGAR_CANE)
+        check_break_unsupported_neighbors(gs, bx, by, bz);
+    if (other_y >= 0) check_break_unsupported_neighbors(gs, bx, other_y, bz);
 }
 
-static bool ray_aabb_intersect(Vec3 orig, Vec3 dir, AABB box, float max_dist, float *out_t) {
+static bool ray_aabb_intersect(Vec3 orig, Vec3 dir, AABB box, float max_dist, float *out_t, int *face) {
     float tmin = 0.0f;
     float tmax = max_dist;
     const float o[3] = {orig.x, orig.y, orig.z};
@@ -294,7 +339,10 @@ static bool ray_aabb_intersect(Vec3 orig, Vec3 dir, AABB box, float max_dist, fl
             float t1 = (bmin[i] - o[i]) * inv;
             float t2 = (bmax[i] - o[i]) * inv;
             if (t1 > t2) { float tmp = t1; t1 = t2; t2 = tmp; }
-            if (t1 > tmin) tmin = t1;
+            if (t1 > tmin) {
+                tmin = t1;
+                if (face) *face = i;
+            }
             if (t2 < tmax) tmax = t2;
             if (tmin > tmax) return false;
         }
@@ -303,9 +351,11 @@ static bool ray_aabb_intersect(Vec3 orig, Vec3 dir, AABB box, float max_dist, fl
     return true;
 }
 
-static int raycast_mob(const GameState *gs, Vec3 origin, Vec3 dir, float max_dist, float *out_dist) {
+int melee_target(const GameState *gs, Vec3 origin, Vec3 dir) {
+    const float max_dist = 4.2f;
     int best_idx = -1;
-    float best_t = max_dist + 1.0f;
+    RaycastHit wall = raycast_solid(gs->world, origin, dir, max_dist);
+    float best_t = wall.hit ? wall.dist : max_dist + 1.0f;
 
     for (int i = 0; i < MAX_MOBS; i++) {
         const Mob *m = &gs->mobs[i];
@@ -318,13 +368,27 @@ static int raycast_mob(const GameState *gs, Vec3 origin, Vec3 dir, float max_dis
             m->x + hw, m->y + mh + 0.25f, m->z + hw
         };
         float t = 0.0f;
-        if (ray_aabb_intersect(origin, dir, box, max_dist, &t) && t < best_t) {
+        if (ray_aabb_intersect(origin, dir, box, max_dist, &t, NULL) && t < best_t) {
+            /* Aim assistance must not reach around corners. */
+            Vec3 center = {m->x, m->y + mh * 0.5f, m->z};
+            Vec3 delta = vec3_sub(center, origin);
+            if (raycast_solid(gs->world, origin, delta, vec3_len(delta)).hit) continue;
             best_t = t;
             best_idx = i;
         }
     }
-    if (best_idx >= 0 && out_dist) *out_dist = best_t;
     return best_idx;
+}
+
+static bool mob_occupies(const GameState *gs, AABB box) {
+    for (int i = 0; i < MAX_MOBS; ++i) {
+        const Mob *m = &gs->mobs[i];
+        if (!m->active) continue;
+        float r = m->width * 0.5f;
+        AABB body = {m->x - r, m->y, m->z - r, m->x + r, m->y + m->height, m->z + r};
+        if (aabb_intersects(body, box)) return true;
+    }
+    return false;
 }
 
 void gameplay_update_interaction(GameState *gs, float dt) {
@@ -337,50 +401,53 @@ void gameplay_update_interaction(GameState *gs, float dt) {
     float cp = cosf(p->pitch);
     Vec3 look = {sinf(p->yaw) * cp, sinf(p->pitch), -cosf(p->yaw) * cp};
 
+    BlockId previous_block = p->target.block;
     p->target = raycast_world(gs->world, origin, look, 5.0f);
 
     ItemStack *held = inventory_get_held(&p->inv);
     ItemId held_id = held ? held->id : ITEM_NONE;
     const ItemDef *held_def = item_get_def(held_id);
 
+    /* Use takes priority over charging, eating, equipping and placing.
+     * Sneak deliberately bypasses interaction for adjacent placement. */
+    if ((in->pressed[ACT_L1] || in->down[ACT_L1]) && !p->sneaking && !in->down[ACT_L2] && p->target.hit) {
+        int x = p->target.bx, y = p->target.by, z = p->target.bz;
+        BlockId id = p->target.block;
+        if (id == BLOCK_DOOR || id == BLOCK_BED || id == BLOCK_CHEST || id == BLOCK_CRAFTING_TABLE ||
+            id == BLOCK_FURNACE || id == BLOCK_FURNACE_LIT || id == BLOCK_TNT) {
+            p->bow_charge = p->eat_timer = p->break_progress = 0.0f;
+            p->breaking = false;
+            if (!in->pressed[ACT_L1]) return;
+            if (id == BLOCK_DOOR) {
+                uint8_t meta = world_get_meta(gs->world, x, y, z);
+                if (meta & 4) {
+                    int base = y - ((meta & 8) != 0);
+                    if (mob_occupies(gs, (AABB){x, base, z, x + 1, base + 2, z + 1})) return;
+                }
+            }
+            if (dynamics_try_interact_block(gs, x, y, z)) {
+                p->swing_timer = 0.2f;
+                return;
+            }
+        }
+    }
+
     /* Break / Melee Attack (R1 or R2) */
     bool attack_pressed = in->pressed[ACT_R1] || in->pressed[ACT_R2];
     bool attack_held = in->down[ACT_R1] || in->down[ACT_R2];
 
-    const float melee_reach = 4.2f;
-    float max_mob_dist = (p->target.hit && p->target.dist < melee_reach) ? p->target.dist : melee_reach;
-    float mob_dist = 0.0f;
-    int hit_mob = raycast_mob(gs, origin, look, max_mob_dist, &mob_dist);
-
-    if (attack_pressed) {
-        p->swing_timer = 0.25f;
-        if (hit_mob >= 0) {
-            if (p->attack_cooldown <= 0.0f) {
-                float dmg = (held_def && held_def->attack_damage > 0.0f) ? held_def->attack_damage : 1.0f;
-                bool crit = (!p->on_ground && !p->in_water && p->vy < -0.5f);
-                if (crit) dmg *= 1.5f;
-
-                Mob *target = &gs->mobs[hit_mob];
-                float dx = target->x - p->x;
-                float dz = target->z - p->z;
-                float hlen = sqrtf(dx * dx + dz * dz);
-                if (hlen < 0.01f) hlen = 1.0f;
-                float kb_strength = crit ? 7.0f : 5.2f;
-
-                combat_damage_mob(gs, hit_mob, dmg, (dx / hlen) * kb_strength, 4.2f, (dz / hlen) * kb_strength);
-                if (crit) {
-                    particles_spawn_burst(gs->particles, target->x, target->y + target->height * 0.7f, target->z, 255, 230, 80, 10);
-                }
-                inventory_damage_held_tool(&p->inv);
-                p->attack_cooldown = 0.35f;
-            }
+    if (attack_pressed || attack_held) {
+        if (attack_pressed) p->swing_timer = 0.25f;
+        if (melee_target(gs, origin, look) >= 0) {
+            if (p->attack_cooldown <= 0.0f) combat_player_melee_attack(gs);
             p->breaking = false;
             p->break_progress = 0.0f;
+            p->bow_charge = p->eat_timer = 0.0f;
             return;
         }
     }
 
-    if (attack_held && p->target.hit && hit_mob < 0) {
+    if ((attack_pressed || attack_held) && p->target.hit) {
         int32_t bx = p->target.bx, by = p->target.by, bz = p->target.bz;
         if (gs->mode == GAMEMODE_CREATIVE) {
             if (attack_pressed || p->place_cooldown <= 0.0f) {
@@ -390,13 +457,15 @@ void gameplay_update_interaction(GameState *gs, float dt) {
             p->breaking = false;
             p->break_progress = 0.0f;
         } else {
-            if (!p->breaking || p->break_x != bx || p->break_y != by || p->break_z != bz) {
+            float needed = block_calc_break_time(p->target.block, held_id);
+            if (!p->breaking || p->break_x != bx || p->break_y != by || p->break_z != bz ||
+                previous_block != p->target.block || p->break_time_needed != needed) {
                 p->breaking = true;
                 p->break_x = bx;
                 p->break_y = by;
                 p->break_z = bz;
                 p->break_progress = 0.0f;
-                p->break_time_needed = block_calc_break_time(p->target.block, held_id);
+                p->break_time_needed = needed;
             }
             if (p->break_time_needed < 0.0f) {
                 /* Unbreakable (e.g. Bedrock) */
@@ -413,6 +482,8 @@ void gameplay_update_interaction(GameState *gs, float dt) {
                 }
             }
         }
+        p->bow_charge = p->eat_timer = 0.0f;
+        return;
     } else {
         p->breaking = false;
         p->break_progress = 0.0f;
@@ -420,18 +491,21 @@ void gameplay_update_interaction(GameState *gs, float dt) {
 
     /* Bow aiming & firing */
     if (held_id == ITEM_BOW) {
+        p->eat_timer = 0.0f;
         bool has_arrow = (gs->mode == GAMEMODE_CREATIVE) || (inventory_count_item(&p->inv, ITEM_ARROW) > 0);
         if (in->down[ACT_L1] && has_arrow) {
             p->bow_charge = cz_clampf(p->bow_charge + dt, 0.0f, 1.0f);
         } else if (in->released[ACT_L1] && p->bow_charge > 0.15f && has_arrow) {
             float power = p->bow_charge;
+            p->bow_charge = 0.0f;
+            int slot = 0;
+            while (slot < MAX_PROJECTILES && gs->projectiles[slot].active) ++slot;
+            if (slot == MAX_PROJECTILES) return;
             combat_fire_arrow(gs, true, origin, look, 18.0f + 18.0f * power, 4.0f + 6.0f * power);
             if (gs->mode == GAMEMODE_SURVIVAL) {
                 inventory_remove_item(&p->inv, ITEM_ARROW, 1);
                 inventory_damage_held_tool(&p->inv);
             }
-            audio_play(SFX_BOW, gs->settings.sfx_volume);
-            p->bow_charge = 0.0f;
         } else if (!in->down[ACT_L1]) {
             p->bow_charge = 0.0f;
         }
@@ -456,14 +530,6 @@ void gameplay_update_interaction(GameState *gs, float dt) {
 
     /* Use / Interact / Place (L1) */
     if (in->pressed[ACT_L1]) {
-        /* 1. Block interaction (chest, furnace, crafting table, door, bed, TNT) */
-        if (!p->sneaking && p->target.hit) {
-            if (dynamics_try_interact_block(gs, p->target.bx, p->target.by, p->target.bz)) {
-                p->swing_timer = 0.2f;
-                return;
-            }
-        }
-
         /* 2. Equip armor on Use */
         if (held_def->armor_slot != ARMOR_NONE && held && held->count > 0) {
             int idx = (int)held_def->armor_slot - 1;
@@ -476,15 +542,24 @@ void gameplay_update_interaction(GameState *gs, float dt) {
 
         /* 3. Buckets */
         if (held_id == ITEM_BUCKET_EMPTY) {
-            RaycastHit fhit = raycast_internal(gs->world, origin, look, 5.0f, true);
+            RaycastHit fhit = raycast_internal(gs->world, origin, look, 5.0f, PICK_FLUID);
             if (fhit.hit && (fhit.block == BLOCK_WATER || fhit.block == BLOCK_LAVA)) {
+                if (world_get_meta(gs->world, fhit.bx, fhit.by, fhit.bz) != 0) return;
                 ItemId filled = (fhit.block == BLOCK_WATER) ? ITEM_BUCKET_WATER : ITEM_BUCKET_LAVA;
+                if (gs->mode == GAMEMODE_SURVIVAL) {
+                    if (held->count > 1) {
+                        int slot = 0;
+                        while (slot < INV_TOTAL_SLOTS && p->inv.slots[slot].count) ++slot;
+                        if (slot == INV_TOTAL_SLOTS) return;
+                        p->inv.slots[slot] = (ItemStack){filled, 1, 0};
+                        held->count--;
+                    } else {
+                        held->id = filled;
+                    }
+                }
                 world_set_block(gs->world, fhit.bx, fhit.by, fhit.bz, BLOCK_AIR, 0);
                 lighting_update_at(gs->world, fhit.bx, fhit.by, fhit.bz);
                 fluids_schedule_around(gs->world, fhit.bx, fhit.by, fhit.bz);
-                if (gs->mode == GAMEMODE_SURVIVAL) {
-                    held->id = filled;
-                }
                 audio_play(SFX_SPLASH, gs->settings.sfx_volume);
                 return;
             }
@@ -493,8 +568,9 @@ void gameplay_update_interaction(GameState *gs, float dt) {
             int32_t px = tdef->replaceable ? p->target.bx : (p->target.bx + p->target.nx);
             int32_t py = tdef->replaceable ? p->target.by : (p->target.by + p->target.ny);
             int32_t pz = tdef->replaceable ? p->target.bz : (p->target.bz + p->target.nz);
-            if (py >= 0 && py < CHUNK_H) {
-                BlockId fluid = (held_id == ITEM_BUCKET_WATER) ? BLOCK_WATER : BLOCK_LAVA;
+            BlockId fluid = (held_id == ITEM_BUCKET_WATER) ? BLOCK_WATER : BLOCK_LAVA;
+            if (can_place_block_at(gs->world, fluid, px, py, pz, p->target.ny) &&
+                !block_is_fluid(world_get_block(gs->world, px, py, pz))) {
                 world_set_block(gs->world, px, py, pz, fluid, 0);
                 lighting_update_at(gs->world, px, py, pz);
                 fluids_schedule_around(gs->world, px, py, pz);
@@ -547,7 +623,9 @@ void gameplay_update_interaction(GameState *gs, float dt) {
     }
 
     /* 5. Block placement */
-    if (in->down[ACT_L1] && p->place_cooldown <= 0.0f && p->target.hit &&
+    /* Buckets and seeds have their own consumption and metadata rules. */
+    if (held_id == ITEM_BUCKET_WATER || held_id == ITEM_BUCKET_LAVA || held_id == ITEM_WHEAT_SEEDS) return;
+    if ((in->pressed[ACT_L1] || in->down[ACT_L1]) && p->place_cooldown <= 0.0f && p->target.hit &&
         held && held->count > 0 && held_def->places_block != BLOCK_AIR) {
         BlockId place_blk = held_def->places_block;
         const BlockDef *target_def = block_get_def(p->target.block);
@@ -557,16 +635,17 @@ void gameplay_update_interaction(GameState *gs, float dt) {
         int32_t hit_ny = target_def->replaceable ? 0 : p->target.ny;
 
         if (can_place_block_at(gs->world, place_blk, px, py, pz, hit_ny)) {
-            float p_h = p->sneaking ? 1.5f : 1.8f;
-            AABB p_box = {p->x - 0.3f, p->y, p->z - 0.3f, p->x + 0.3f, p->y + p_h, p->z + 0.3f};
-            AABB b_box = {(float)px, (float)py, (float)pz, (float)(px + 1), (float)(py + 1), (float)(pz + 1)};
-
-            if (!block_is_solid(place_blk) || !aabb_intersects(p_box, b_box)) {
+            AABB b_box = block_bounds(place_blk, px, py, pz);
+            if (place_blk == BLOCK_DOOR) b_box.max_y += 1.0f;
+            float height = p->sneaking || in->down[ACT_L2] ? 1.5f : 1.8f;
+            AABB body = {p->x - 0.3f, p->y, p->z - 0.3f, p->x + 0.3f, p->y + height, p->z + 0.3f};
+            if (!block_is_solid(place_blk) || (!aabb_intersects(body, b_box) && !mob_occupies(gs, b_box))) {
                 uint8_t meta = player_facing_dir(p->yaw);
                 if (place_blk == BLOCK_DOOR) {
                     world_set_block(gs->world, px, py, pz, BLOCK_DOOR, meta);
                     world_set_block(gs->world, px, py + 1, pz, BLOCK_DOOR, (uint8_t)(meta | 0x08));
                     lighting_update_at(gs->world, px, py + 1, pz);
+                    fluids_schedule_around(gs->world, px, py + 1, pz);
                 } else {
                     world_set_block(gs->world, px, py, pz, place_blk, meta);
                     if (place_blk == BLOCK_CHEST) {

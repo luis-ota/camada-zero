@@ -3,9 +3,6 @@
 #include <math.h>
 #include <stdlib.h>
 
-static float g_furnace_tick_accum = 0.0f;
-static float g_crop_tick_accum = 0.0f;
-
 ItemId furnace_get_smelt_result(ItemId input) {
     switch ((int)input) {
         case BLOCK_IRON_ORE:     return ITEM_IRON_INGOT;
@@ -25,37 +22,33 @@ ItemId furnace_get_smelt_result(ItemId input) {
     }
 }
 
-static uint16_t get_fuel_ticks(ItemId id) {
-    if (id == ITEM_NONE) return 0;
-    uint16_t t = item_get_def(id)->fuel_ticks;
-    if (t > 0) return t;
-    switch ((int)id) {
-        case ITEM_COAL:           return 1600;
-        case ITEM_STICK:          return 100;
-        case BLOCK_OAK_PLANKS:
-        case BLOCK_BIRCH_PLANKS:
-        case BLOCK_SPRUCE_PLANKS:
-        case BLOCK_OAK_LOG:
-        case BLOCK_BIRCH_LOG:
-        case BLOCK_SPRUCE_LOG:    return 300;
-        case BLOCK_COAL_BLOCK:    return 16000;
-        default:                  return 0;
-    }
-}
-
 static void tick_furnaces(GameState *gs) {
     World *w = gs->world;
     for (int i = 0; i < MAX_BLOCK_ENTITIES; i++) {
         BlockEntity *be = &w->block_entities[i];
         if (!be->active || be->type != BE_FURNACE) continue;
+        BlockId cur = world_get_block(w, be->x, be->y, be->z);
+        if (cur != BLOCK_FURNACE && cur != BLOCK_FURNACE_LIT) continue;
 
         ItemStack *in = &be->data.furnace.input;
         ItemStack *fuel = &be->data.furnace.fuel;
         ItemStack *out = &be->data.furnace.output;
 
         ItemId result = (in->id != ITEM_NONE && in->count > 0) ? furnace_get_smelt_result(in->id) : ITEM_NONE;
-        bool can_output = (result != ITEM_NONE) &&
-                          (out->id == ITEM_NONE || (out->id == result && out->count < 64));
+        bool can_output = result != ITEM_NONE &&
+                          (!out->count || (out->id == result && out->count < item_get_def(result)->max_stack));
+
+        /* Ignite before cooking so the last smelt never consumes the next fuel. */
+        if (!be->data.furnace.burn_ticks && can_output && fuel->count) {
+            uint16_t ticks = item_get_def(fuel->id)->fuel_ticks;
+            if (ticks && (fuel->id != ITEM_BUCKET_LAVA || fuel->count == 1)) {
+                be->data.furnace.burn_ticks = be->data.furnace.burn_max = ticks;
+                if (fuel->id == ITEM_BUCKET_LAVA)
+                    *fuel = (ItemStack){ITEM_BUCKET_EMPTY, 1, 0};
+                else if (--fuel->count == 0)
+                    *fuel = (ItemStack){0};
+            }
+        }
 
         if (be->data.furnace.burn_ticks > 0) {
             be->data.furnace.burn_ticks--;
@@ -64,15 +57,8 @@ static void tick_furnaces(GameState *gs) {
                 be->data.furnace.cook_ticks++;
                 if (be->data.furnace.cook_ticks >= be->data.furnace.cook_max) {
                     be->data.furnace.cook_ticks = 0;
-                    in->count--;
-                    if (in->count == 0) in->id = ITEM_NONE;
-                    if (out->id == ITEM_NONE) {
-                        out->id = result;
-                        out->count = 1;
-                        out->durability = 0;
-                    } else {
-                        out->count++;
-                    }
+                    if (--in->count == 0) *in = (ItemStack){0};
+                    *out = (ItemStack){result, (uint8_t)(out->count + 1), 0};
                 }
             } else {
                 be->data.furnace.cook_ticks = 0;
@@ -81,18 +67,7 @@ static void tick_furnaces(GameState *gs) {
             be->data.furnace.cook_ticks = 0;
         }
 
-        if (be->data.furnace.burn_ticks == 0 && can_output && fuel->id != ITEM_NONE && fuel->count > 0) {
-            uint16_t ft = get_fuel_ticks(fuel->id);
-            if (ft > 0) {
-                be->data.furnace.burn_ticks = ft;
-                be->data.furnace.burn_max = ft;
-                fuel->count--;
-                if (fuel->count == 0) fuel->id = ITEM_NONE;
-            }
-        }
-
         /* Sync lit/unlit furnace block state */
-        BlockId cur = world_get_block(w, be->x, be->y, be->z);
         bool should_lit = (be->data.furnace.burn_ticks > 0);
         if (should_lit && cur == BLOCK_FURNACE) {
             uint8_t meta = world_get_meta(w, be->x, be->y, be->z);
@@ -112,13 +87,14 @@ static void tick_crops(GameState *gs) {
     int32_t py = cz_floori(gs->player.y);
     int32_t pz = cz_floori(gs->player.z);
 
+    /* Sample columns, not isolated voxels. A plant in range gets a growth
+       opportunity about every 45 seconds instead of every 13 minutes. */
     for (int s = 0; s < 12; s++) {
         int32_t x = px + (rand() % 33) - 16;
         int32_t z = pz + (rand() % 33) - 16;
-        int32_t y = py + (rand() % 17) - 8;
-        if (y < 1 || y >= CHUNK_H) continue;
-
-        if (world_get_block(w, x, y, z) == BLOCK_WHEAT) {
+        for (int y = cz_clampi(py - 8, 1, CHUNK_H); y <= py + 8 && y < CHUNK_H; y++) {
+            if (world_get_block(w, x, y, z) != BLOCK_WHEAT ||
+                world_get_block(w, x, y - 1, z) != BLOCK_FARMLAND) continue;
             uint8_t stage = world_get_meta(w, x, y, z) & 0x07;
             if (stage < 7) {
                 world_set_meta(w, x, y, z, (uint8_t)(stage + 1));
@@ -129,13 +105,12 @@ static void tick_crops(GameState *gs) {
 
 void dynamics_ignite_tnt(GameState *gs, int32_t x, int32_t y, int32_t z, float fuse_sec) {
     if (!gs || !gs->world) return;
-    if (world_get_block(gs->world, x, y, z) == BLOCK_TNT) {
-        world_set_block(gs->world, x, y, z, BLOCK_AIR, 0);
-        lighting_update_at(gs->world, x, y, z);
-    }
-
     for (int i = 0; i < MAX_TNT_PRIMED; i++) {
         if (!gs->primed_tnt[i].active) {
+            if (world_get_block(gs->world, x, y, z) == BLOCK_TNT) {
+                world_set_block(gs->world, x, y, z, BLOCK_AIR, 0);
+                lighting_update_at(gs->world, x, y, z);
+            }
             PrimedTNT *t = &gs->primed_tnt[i];
             t->active = true;
             t->x = (float)x + 0.5f;
@@ -151,6 +126,32 @@ void dynamics_ignite_tnt(GameState *gs, int32_t x, int32_t y, int32_t z, float f
     }
 }
 
+static int free_drop_slots(const GameState *gs) {
+    int free_slots = 0;
+    for (int i = 0; i < MAX_DROPPED_ITEMS; i++)
+        if (!gs->dropped_items[i].active) free_slots++;
+    return free_slots;
+}
+
+static bool spill_container(GameState *gs, const BlockEntity *be) {
+    if (!be) return true;
+    ItemStack stacks[CHEST_SLOTS];
+    int n = 0;
+    if (be->type == BE_CHEST) {
+        for (int i = 0; i < CHEST_SLOTS; i++)
+            if (be->data.chest.slots[i].count) stacks[n++] = be->data.chest.slots[i];
+    } else if (be->type == BE_FURNACE) {
+        if (be->data.furnace.input.count) stacks[n++] = be->data.furnace.input;
+        if (be->data.furnace.fuel.count) stacks[n++] = be->data.furnace.fuel;
+        if (be->data.furnace.output.count) stacks[n++] = be->data.furnace.output;
+    }
+    /* Spare the container rather than evict drops when the pool is full. */
+    if (n > free_drop_slots(gs)) return false;
+    for (int i = 0; i < n; i++)
+        dropped_items_spawn(gs, be->x + 0.5f, be->y + 0.5f, be->z + 0.5f, stacks[i]);
+    return true;
+}
+
 void dynamics_explode(GameState *gs, float x, float y, float z, float radius) {
     if (!gs || !gs->world || radius <= 0.0f) return;
     World *w = gs->world;
@@ -159,6 +160,37 @@ void dynamics_explode(GameState *gs, float x, float y, float z, float radius) {
     int32_t cy = cz_floori(y);
     int32_t cz = cz_floori(z);
 
+    /* Blast damage & knockback to player */
+    float blast_range = radius * 1.6f;
+    float pdx = gs->player.x - x;
+    float pdy = (gs->player.y + 0.9f) - y;
+    float pdz = gs->player.z - z;
+    float pdist = sqrtf(pdx * pdx + pdy * pdy + pdz * pdz);
+    Vec3 origin = {x, y, z};
+    if (pdist < blast_range && pdist > 0.001f &&
+        !raycast_solid(w, origin, vec3_scale((Vec3){pdx,pdy,pdz}, 1.f/pdist), pdist).hit) {
+        float impact = 1.0f - (pdist / blast_range);
+        float dmg = impact * 18.0f;
+        float kb = impact * 10.0f;
+        player_damage(gs, dmg, (pdx / pdist) * kb, 4.0f * impact, (pdz / pdist) * kb);
+    }
+
+    /* Blast damage & knockback to mobs */
+    for (int i = 0; i < MAX_MOBS; i++) {
+        Mob *m = &gs->mobs[i];
+        if (!m->active) continue;
+        float mdx = m->x - x;
+        float mdy = (m->y + m->height * 0.5f) - y;
+        float mdz = m->z - z;
+        float mdist = sqrtf(mdx * mdx + mdy * mdy + mdz * mdz);
+        if (mdist < blast_range && mdist > 0.001f &&
+            !raycast_solid(w, origin, vec3_scale((Vec3){mdx,mdy,mdz}, 1.f/mdist), mdist).hit) {
+            float impact = 1.0f - (mdist / blast_range);
+            float dmg = impact * 20.0f;
+            float kb = impact * 10.0f;
+            combat_damage_mob(gs, i, dmg, (mdx / mdist) * kb, 4.0f * impact, (mdz / mdist) * kb);
+        }
+    }
     for (int32_t dy = -r; dy <= r; dy++) {
         int32_t by = cy + dy;
         if (by <= 0 || by >= CHUNK_H) continue;
@@ -186,10 +218,21 @@ void dynamics_explode(GameState *gs, float x, float y, float z, float radius) {
                     continue;
                 }
 
-                if ((rand() % 4) == 0 && def->drop_item != ITEM_NONE) {
+                if (blk == BLOCK_CHEST || blk == BLOCK_FURNACE || blk == BLOCK_FURNACE_LIT) {
+                    if (!spill_container(gs, world_get_block_entity(w, bx, by, bz))) continue;
+                    world_remove_block_entity(w, bx, by, bz);
+                } else if (blk == BLOCK_DOOR) {
+                    uint8_t meta = world_get_meta(w, bx, by, bz);
+                    int32_t other = by + ((meta & 0x08) ? -1 : 1);
+                    if (world_get_block(w, bx, other, bz) == BLOCK_DOOR &&
+                        ((meta ^ world_get_meta(w, bx, other, bz)) & 0x08)) {
+                        world_set_block(w, bx, other, bz, BLOCK_AIR, 0);
+                        fluids_schedule_around(w, bx, other, bz);
+                    }
+                }
+                if ((rand() % 4) == 0 && def->drop_item != ITEM_NONE && free_drop_slots(gs)) {
                     dropped_items_spawn(gs, bx + 0.5f, by + 0.5f, bz + 0.5f, (ItemStack){def->drop_item, 1, 0});
                 }
-                world_remove_block_entity(w, bx, by, bz);
                 world_set_block(w, bx, by, bz, BLOCK_AIR, 0);
                 fluids_schedule_around(w, bx, by, bz);
             }
@@ -200,51 +243,25 @@ void dynamics_explode(GameState *gs, float x, float y, float z, float radius) {
     particles_spawn_burst(gs->particles, x, y, z, 230, 180, 120, 24);
     audio_play(SFX_EXPLODE, gs->settings.sfx_volume);
 
-    /* Blast damage & knockback to player */
-    float blast_range = radius * 1.6f;
-    float pdx = gs->player.x - x;
-    float pdy = (gs->player.y + 0.9f) - y;
-    float pdz = gs->player.z - z;
-    float pdist = sqrtf(pdx * pdx + pdy * pdy + pdz * pdz);
-    if (pdist < blast_range && pdist > 0.001f) {
-        float impact = 1.0f - (pdist / blast_range);
-        float dmg = impact * 18.0f;
-        float kb = impact * 10.0f;
-        player_damage(gs, dmg, (pdx / pdist) * kb, 4.0f * impact, (pdz / pdist) * kb);
-    }
+}
 
-    /* Blast damage & knockback to mobs */
-    for (int i = 0; i < MAX_MOBS; i++) {
-        Mob *m = &gs->mobs[i];
-        if (!m->active) continue;
-        float mdx = m->x - x;
-        float mdy = (m->y + m->height * 0.5f) - y;
-        float mdz = m->z - z;
-        float mdist = sqrtf(mdx * mdx + mdy * mdy + mdz * mdz);
-        if (mdist < blast_range && mdist > 0.001f) {
-            float impact = 1.0f - (mdist / blast_range);
-            float dmg = impact * 20.0f;
-            float kb = impact * 10.0f;
-            combat_damage_mob(gs, i, dmg, (mdx / mdist) * kb, 4.0f * impact, (mdz / mdist) * kb);
-        }
+void furnaces_update(GameState *gs, float dt) {
+    gs->furnace_accum += dt;
+    while (gs->furnace_accum >= 0.05f) {
+        gs->furnace_accum -= 0.05f;
+        tick_furnaces(gs);
     }
 }
 
 void dynamics_update(GameState *gs, float dt) {
     if (!gs || !gs->world || dt <= 0.0f) return;
     if (dt > 0.05f) dt = 0.05f;
-
-    /* 20 Hz furnace ticking */
-    g_furnace_tick_accum += dt;
-    while (g_furnace_tick_accum >= 0.05f) {
-        g_furnace_tick_accum -= 0.05f;
-        tick_furnaces(gs);
-    }
+    furnaces_update(gs, dt);
 
     /* Crop growth ticks */
-    g_crop_tick_accum += dt;
-    if (g_crop_tick_accum >= 0.5f) {
-        g_crop_tick_accum -= 0.5f;
+    gs->crop_accum += dt;
+    if (gs->crop_accum >= 0.5f) {
+        gs->crop_accum -= 0.5f;
         tick_crops(gs);
     }
 
@@ -286,6 +303,60 @@ void dynamics_update(GameState *gs, float dt) {
     }
 }
 
+static void toggle_door(GameState *gs, int32_t x, int32_t y, int32_t z) {
+    World *w = gs->world;
+    uint8_t meta = world_get_meta(w, x, y, z);
+    bool top = (meta & 0x08) != 0;
+    int32_t other = top ? y - 1 : y + 1;
+    BlockId neighbor = world_get_block(w, x, other, z);
+    uint8_t other_meta = world_get_meta(w, x, other, z);
+    bool paired = neighbor == BLOCK_DOOR && ((meta ^ other_meta) & 0x08);
+    /* Older villages generated only the bottom panel. */
+    bool restore_top = !top && other < CHUNK_H && neighbor == BLOCK_AIR;
+    if (paired && top) meta = other_meta;
+    uint8_t bottom_meta = (uint8_t)((meta & ~0x08) ^ 0x04);
+    int32_t base = top && paired ? other : y;
+    int height = paired || restore_top ? 2 : 1;
+    Player *p = &gs->player;
+    AABB body = {p->x - 0.3f, p->y, p->z - 0.3f,
+                 p->x + 0.3f, p->y + (p->sneaking ? 1.5f : 1.8f), p->z + 0.3f};
+    AABB closed = {x, base, z, x + 1, base + height, z + 1};
+    if (!(bottom_meta & 0x04) && aabb_intersects(body, closed)) {
+        ui_show_toast(&gs->ui, "Step out of the doorway", 1.5f);
+        return;
+    }
+    world_set_meta(w, x, base, z, top && !paired ? bottom_meta | 0x08 : bottom_meta);
+    if (restore_top)
+        world_set_block(w, x, base + 1, z, BLOCK_DOOR, bottom_meta | 0x08);
+    else if (paired)
+        world_set_meta(w, x, base + 1, z, bottom_meta | 0x08);
+    audio_play(SFX_PLACE, gs->settings.sfx_volume);
+}
+
+static void use_bed(GameState *gs, int32_t x, int32_t y, int32_t z) {
+    World *w = gs->world;
+    /* A standing player on the half-height mattress spans two cells above it. */
+    for (int dy = 1; dy <= 2; dy++) {
+        BlockId above = world_get_block(w, x, y + dy, z);
+        if (y + dy >= CHUNK_H || block_is_solid(above) || block_is_fluid(above)) {
+            ui_show_toast(&gs->ui, "Clear the space above the bed", 2.0f);
+            return;
+        }
+    }
+    gs->player.spawn_x = x + 0.5f;
+    gs->player.spawn_y = y + 0.5f;
+    gs->player.spawn_z = z + 0.5f;
+    /* Match the same night interval used by hostile mobs. */
+    if (w->time_of_day >= 0.48f && w->time_of_day <= 0.96f) {
+        w->time_of_day = 0.02f;
+        w->day_count++;
+        ui_show_toast(&gs->ui, "Respawn point set - Slept until dawn", 2.5f);
+    } else {
+        ui_show_toast(&gs->ui, "Respawn point set - Sleep at night", 2.0f);
+    }
+    audio_play(SFX_UI_CONFIRM, gs->settings.sfx_volume);
+}
+
 bool dynamics_try_interact_block(GameState *gs, int32_t x, int32_t y, int32_t z) {
     if (!gs || !gs->world) return false;
     World *w = gs->world;
@@ -302,56 +373,30 @@ bool dynamics_try_interact_block(GameState *gs, int32_t x, int32_t y, int32_t z)
 
         case BLOCK_FURNACE:
         case BLOCK_FURNACE_LIT:
-            if (!world_get_block_entity(w, x, y, z)) {
-                world_create_block_entity(w, BE_FURNACE, x, y, z);
+        case BLOCK_CHEST: {
+            BlockEntityType type = blk == BLOCK_CHEST ? BE_CHEST : BE_FURNACE;
+            BlockEntity *be = world_get_block_entity(w, x, y, z);
+            if (!be) be = world_create_block_entity(w, type, x, y, z);
+            if (!be || be->type != type) {
+                ui_show_toast(&gs->ui, "Cannot open this container", 2.0f);
+                return true;
             }
             gs->ui.open_be_x = x;
             gs->ui.open_be_y = y;
             gs->ui.open_be_z = z;
             gs->ui.inv_cursor = 0;
             gs->ui.inv_grabbed_slot = -1;
-            gs->ui.screen = SCREEN_FURNACE;
+            gs->ui.screen = type == BE_CHEST ? SCREEN_CHEST : SCREEN_FURNACE;
             audio_play(SFX_UI_CONFIRM, gs->settings.sfx_volume);
-            return true;
-
-        case BLOCK_CHEST:
-            if (!world_get_block_entity(w, x, y, z)) {
-                world_create_block_entity(w, BE_CHEST, x, y, z);
-            }
-            gs->ui.open_be_x = x;
-            gs->ui.open_be_y = y;
-            gs->ui.open_be_z = z;
-            gs->ui.inv_cursor = 0;
-            gs->ui.inv_grabbed_slot = -1;
-            gs->ui.screen = SCREEN_CHEST;
-            audio_play(SFX_UI_CONFIRM, gs->settings.sfx_volume);
-            return true;
-
-        case BLOCK_DOOR: {
-            uint8_t meta = world_get_meta(w, x, y, z);
-            uint8_t new_meta = meta ^ 0x04;
-            world_set_meta(w, x, y, z, new_meta);
-            int32_t other_y = (meta & 0x08) ? (y - 1) : (y + 1);
-            if (other_y >= 0 && other_y < CHUNK_H && world_get_block(w, x, other_y, z) == BLOCK_DOOR) {
-                uint8_t ometa = world_get_meta(w, x, other_y, z);
-                world_set_meta(w, x, other_y, z, (uint8_t)((ometa & ~0x04) | (new_meta & 0x04)));
-            }
-            audio_play(SFX_PLACE, gs->settings.sfx_volume);
             return true;
         }
 
+        case BLOCK_DOOR:
+            toggle_door(gs, x, y, z);
+            return true;
+
         case BLOCK_BED:
-            gs->player.spawn_x = (float)x + 0.5f;
-            gs->player.spawn_y = (float)y + 0.6f;
-            gs->player.spawn_z = (float)z + 0.5f;
-            if (w->time_of_day >= 0.48f || w->time_of_day < 0.02f) {
-                w->time_of_day = 0.02f;
-                w->day_count++;
-                ui_show_toast(&gs->ui, "Respawn point set - Slept until dawn", 2.5f);
-            } else {
-                ui_show_toast(&gs->ui, "Respawn point set", 2.0f);
-            }
-            audio_play(SFX_UI_CONFIRM, gs->settings.sfx_volume);
+            use_bed(gs, x, y, z);
             return true;
 
         case BLOCK_TNT:

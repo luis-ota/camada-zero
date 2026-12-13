@@ -8,7 +8,8 @@ static SDL_GLContext g_gl_ctx = NULL;
 static Uint64 g_perf_freq = 0;
 
 bool platform_init(const char *title, int width, int height) {
-    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMECONTROLLER | SDL_INIT_JOYSTICK) != 0) {
+    /* Audio and controllers initialize independently; either may be unavailable. */
+    if (SDL_Init(SDL_INIT_VIDEO) != 0) {
         fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
         return false;
     }
@@ -19,43 +20,33 @@ bool platform_init(const char *title, int width, int height) {
     SDL_GL_SetAttribute(SDL_GL_RED_SIZE, 8);
     SDL_GL_SetAttribute(SDL_GL_GREEN_SIZE, 8);
     SDL_GL_SetAttribute(SDL_GL_BLUE_SIZE, 8);
-    SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
     SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
 
     Uint32 win_flags = SDL_WINDOW_OPENGL | SDL_WINDOW_SHOWN;
-    g_window = SDL_CreateWindow(
-        title,
-        SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
-        width, height,
-        win_flags
-    );
-    if (!g_window) {
-        /* Fallback to 16-bit depth if 24-bit fails on some EGL configs */
-        SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 16);
+    /* Some EGL drivers only reject the depth format at context creation. */
+    for (int depth = 24; depth >= 16; depth -= 8) {
+        SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, depth);
         g_window = SDL_CreateWindow(
             title,
             SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
             width, height,
             win_flags
         );
-    }
-    if (!g_window) {
-        fprintf(stderr, "SDL_CreateWindow failed: %s\n", SDL_GetError());
-        SDL_Quit();
-        return false;
-    }
-
-    g_gl_ctx = SDL_GL_CreateContext(g_window);
-    if (!g_gl_ctx) {
-        fprintf(stderr, "SDL_GL_CreateContext failed: %s\n", SDL_GetError());
+        if (!g_window) continue;
+        g_gl_ctx = SDL_GL_CreateContext(g_window);
+        if (g_gl_ctx) break;
         SDL_DestroyWindow(g_window);
         g_window = NULL;
+    }
+
+    if (!g_gl_ctx) {
+        fprintf(stderr, "SDL GLES window/context failed: %s\n", SDL_GetError());
         SDL_Quit();
         return false;
     }
 
     if (SDL_GL_SetSwapInterval(-1) != 0) {
-        SDL_GL_SetSwapInterval(0);
+        SDL_GL_SetSwapInterval(1);
     }
     SDL_ShowCursor(SDL_DISABLE);
     g_perf_freq = SDL_GetPerformanceFrequency();

@@ -111,6 +111,9 @@ static const char *time_phase_name(float tod) {
     return "Dawn";
 }
 
+static void draw_play_hud(GameState *gs);
+static void draw_notifications(GameState *gs);
+
 void hud_render(GameState *gs) {
     if (!gs || !gs->renderer || !gs->world) return;
     if (gs->ui.screen != SCREEN_PLAYING) return;
@@ -135,6 +138,17 @@ void hud_render(GameState *gs) {
         renderer_draw_rect(r, CZ_SCREEN_W - 28, 28, 28, CZ_SCREEN_H - 56, 220, 20, 20, a);
     }
 
+    if (gs->settings.show_hud) {
+        draw_play_hud(gs);
+    } else {
+        g_last_hotbar = -1;
+    }
+    draw_notifications(gs);
+}
+
+static void draw_play_hud(GameState *gs) {
+    Renderer *r = gs->renderer;
+    Player *p = &gs->player;
     /* Classic crisp outlined Minecraft crosshair */
     float cx = CZ_SCREEN_W * 0.5f;
     float cy = CZ_SCREEN_H * 0.5f;
@@ -144,8 +158,8 @@ void hud_render(GameState *gs) {
     renderer_draw_rect(r, cx - 1, cy - 7, 2, 14, 248, 250, 255, 235);
 
     /* Block breaking progress bar under crosshair */
-    if (p->breaking && p->break_time_needed > 0.0f) {
-        float frac = cz_clampf(p->break_progress / p->break_time_needed, 0.0f, 1.0f);
+    if (p->breaking) {
+        float frac = cz_clampf(p->break_progress, 0.0f, 1.0f);
         renderer_draw_rect(r, cx - 23, cy + 13, 46, 6, 14, 14, 18, 215);
         renderer_draw_rect(r, cx - 22, cy + 14, 44, 4, 34, 36, 42, 220);
         renderer_draw_rect(r, cx - 22, cy + 14, 44.0f * frac, 4, 245, 215, 75, 245);
@@ -159,7 +173,7 @@ void hud_render(GameState *gs) {
     const float hb_y = CZ_SCREEN_H - 43.0f;
 
     /* Item name popup tracking */
-    ItemStack *held = &p->inv.slots[p->inv.selected_hotbar];
+    ItemStack *held = &p->inv.slots[cz_clampi(p->inv.selected_hotbar, 0, HOTBAR_SLOTS - 1)];
     if (p->inv.selected_hotbar != g_last_hotbar || held->id != g_last_held_id) {
         g_last_hotbar = p->inv.selected_hotbar;
         g_last_held_id = held->id;
@@ -238,9 +252,11 @@ void hud_render(GameState *gs) {
     if (g_item_popup_timer > 0.0f && g_item_popup_name[0]) {
         float fade = cz_clampf(g_item_popup_timer / 0.5f, 0.0f, 1.0f);
         uint8_t a = (uint8_t)(fade * 255.0f);
-        float pw = font_measure_width(g_item_popup_name, 1.0f);
-        float py = (gs->mode == GAMEMODE_SURVIVAL) ? (hb_y - 45.0f) : (hb_y - 24.0f);
-        font_draw_text_shadow(r, (CZ_SCREEN_W - pw) * 0.5f, py, g_item_popup_name, 1.0f, 255, 250, 230, a);
+        float pw = font_measure_width(g_item_popup_name, 1.5f);
+        float py = (gs->mode == GAMEMODE_SURVIVAL) ? (hb_y - 55.0f) : (hb_y - 24.0f);
+        float px = (CZ_SCREEN_W - pw) * 0.5f;
+        renderer_draw_rect(r, px - 6, py - 3, pw + 12, 18, 12, 14, 18, (uint8_t)(fade * 175));
+        font_draw_text_shadow(r, px, py, g_item_popup_name, 1.5f, 255, 250, 230, a);
     }
 
     /* 3D Beveled Minecraft-style Hotbar frame */
@@ -293,6 +309,11 @@ void hud_render(GameState *gs) {
         }
     }
 
+}
+
+static void draw_notifications(GameState *gs) {
+    Renderer *r = gs->renderer;
+    Player *p = &gs->player;
     /* Compact semi-transparent top-left telemetry (toggleable with SELECT / F3) */
     if (gs->settings.show_fps) {
         BiomeId biome = world_get_biome(gs->world, cz_floori(p->x), cz_floori(p->z));
@@ -311,9 +332,11 @@ void hud_render(GameState *gs) {
         snprintf(line3, sizeof(line3), "%s | %s (%02d:%02d)",
                  biome_get_name(biome), time_phase_name(gs->world->time_of_day), hh, mm);
 
-        renderer_draw_rect(r, 6, 6, 252, 37, 10, 12, 18, 138);
-        renderer_draw_rect(r, 6, 6, 252, 1, 90, 105, 130, 140);
-        renderer_draw_rect(r, 6, 42, 252, 1, 20, 24, 34, 150);
+        float width = 10 + fmaxf(font_measure_width(line1, 1), fmaxf(font_measure_width(line2, 1),
+                                                                   font_measure_width(line3, 1)));
+        renderer_draw_rect(r, 6, 6, width, 37, 10, 12, 18, 180);
+        renderer_draw_rect(r, 6, 6, width, 1, 90, 105, 130, 140);
+        renderer_draw_rect(r, 6, 42, width, 1, 20, 24, 34, 150);
         font_draw_text_shadow(r, 11, 10, line1, 1.0f, 242, 244, 248, 255);
         font_draw_text_shadow(r, 11, 21, line2, 1.0f, 208, 224, 242, 255);
         font_draw_text_shadow(r, 11, 32, line3, 1.0f, 196, 236, 188, 255);

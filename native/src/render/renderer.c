@@ -1,4 +1,4 @@
-#include "core/render_api.h"
+#include "mesh.h"
 #include "core/game.h"
 #include <GLES2/gl2.h>
 #include <stdio.h>
@@ -13,18 +13,6 @@ typedef struct {
 } RenderVert3D;
 
 typedef struct {
-    GLuint opaque_vbo;
-    GLuint trans_vbo;
-    uint16_t opaque_quads;
-    uint16_t trans_quads;
-    bool built;
-} SectionMesh;
-
-typedef struct {
-    SectionMesh sections[CHUNK_SECTIONS];
-} RenderChunkData;
-
-typedef struct {
     float horizon[3];
     float zenith[3];
     float fog[3];
@@ -33,18 +21,12 @@ typedef struct {
     float star_alpha;
 } SkyColors;
 
-/* External module functions (mesher.c, sky.c, entity_render.c) */
-extern void mesher_init(void);
-extern void mesher_shutdown(void);
-extern GLuint mesher_get_quad_ibo(void);
-extern void mesher_build_section(const World *w, Chunk *c, int sec_y, bool ao_enabled);
-extern void mesher_free_chunk_data(Chunk *c);
-
 extern void sky_compute_colors(float tod, SkyColors *out);
 extern void sky_render(Renderer *r, const Camera *cam, const SkyColors *sc,
                        float time_of_day, float total_time);
 
-extern void entity_render_all(Renderer *r, const GameState *gs, float sky_brightness);
+extern void entity_render_visible(Renderer *r, const GameState *gs, float sky_brightness,
+                                  const Camera *cam);
 
 #define MAX_2D_QUADS 2048
 #define MAX_2D_VERTS (MAX_2D_QUADS * 6)
@@ -60,6 +42,11 @@ struct Renderer {
     int radius;
     bool ao;
     float res_scale;
+    GLuint world_fbo, world_color, world_depth;
+    GLuint upscale_prog;
+    GLint upscale_pos;
+    int world_w, world_h;
+    bool scaled_frame;
     GLuint atlas_tex;
     uint8_t *atlas_rgba;
 
@@ -167,7 +154,7 @@ static const char *CHUNK_VS =
     "    gl_Position = u_vp * vec4(wpos, 1.0);\n"
     "    float tx = mod(a_tile, 16.0);\n"
     "    float ty = floor(a_tile / 16.0);\n"
-    "    v_uv = vec2(tx, ty) * 0.0625 + a_uv * 0.00390625;\n"
+    "    v_uv = vec2(tx, ty) * 0.0625 + clamp(a_uv, 0.125, 15.875) * 0.00390625;\n"
     "    float sky = (a_light.x / 15.0) * u_sky_bright;\n"
     "    float blk = a_light.y / 15.0;\n"
     "    vec3 lsky = vec3(sky * 0.96, sky * 0.98, sky) * u_sky_tint;\n"
@@ -230,8 +217,8 @@ static const char *BASIC_VS =
     "attribute vec2 a_uv;\n"
     "attribute vec4 a_color;\n"
     "uniform mat4 u_mvp;\n"
-    "varying vec2 v_uv;\n"
-    "varying vec4 v_color;\n"
+    "varying mediump vec2 v_uv;\n"
+    "varying lowp vec4 v_color;\n"
     "void main() {\n"
     "    gl_Position = u_mvp * vec4(a_pos, 1.0);\n"
     "    v_uv = a_uv;\n"
@@ -242,8 +229,8 @@ static const char *BASIC_FS =
     "#version 100\n"
     "precision mediump float;\n"
     "uniform sampler2D u_atlas;\n"
-    "varying vec2 v_uv;\n"
-    "varying vec4 v_color;\n"
+    "varying mediump vec2 v_uv;\n"
+    "varying lowp vec4 v_color;\n"
     "void main() {\n"
     "    vec4 tex = texture2D(u_atlas, v_uv);\n"
     "    if (tex.a < 0.05) discard;\n"
@@ -358,6 +345,100 @@ static bool aabb_in_frustum(const Camera *cam, float min_x, float min_y, float m
     return true;
 }
 
+/* A single oversized triangle avoids a diagonal seam and a per-frame VBO upload. */
+static const char *UPSCALE_VS =
+    "#version 100\n"
+    "attribute vec2 a_pos;\n"
+    "varying mediump vec2 v_uv;\n"
+    "void main() {\n"
+    "    gl_Position = vec4(a_pos, 0.0, 1.0);\n"
+    "    v_uv = a_pos * 0.5 + 0.5;\n"
+    "}\n";
+
+static const char *UPSCALE_FS =
+    "#version 100\n"
+    "precision mediump float;\n"
+    "uniform sampler2D u_world;\n"
+    "varying mediump vec2 v_uv;\n"
+    "void main() { gl_FragColor = texture2D(u_world, v_uv); }\n";
+
+static void free_world_target(Renderer *r) {
+    if (r->world_fbo) glDeleteFramebuffers(1, &r->world_fbo);
+    if (r->world_depth) glDeleteRenderbuffers(1, &r->world_depth);
+    if (r->world_color) glDeleteTextures(1, &r->world_color);
+    r->world_fbo = r->world_depth = r->world_color = 0;
+}
+
+static void configure_world_target(Renderer *r) {
+    int width = (int)(CZ_SCREEN_W * r->res_scale + 0.5f);
+    int height = (int)(CZ_SCREEN_H * r->res_scale + 0.5f);
+    /* Cache failures too: never retry allocation every frame on unsupported drivers. */
+    if (width == r->world_w && height == r->world_h) return;
+    free_world_target(r);
+    r->world_w = width;
+    r->world_h = height;
+    if (width == CZ_SCREEN_W && height == CZ_SCREEN_H) return;
+
+    if (!r->upscale_prog) {
+        r->upscale_prog = link_program(UPSCALE_VS, UPSCALE_FS);
+        if (!r->upscale_prog) goto fallback;
+        r->upscale_pos = glGetAttribLocation(r->upscale_prog, "a_pos");
+        glUseProgram(r->upscale_prog);
+        glUniform1i(glGetUniformLocation(r->upscale_prog, "u_world"), 0);
+    }
+
+    glGenFramebuffers(1, &r->world_fbo);
+    glGenTextures(1, &r->world_color);
+    glGenRenderbuffers(1, &r->world_depth);
+    if (!r->world_fbo || !r->world_color || !r->world_depth) goto fallback;
+    glBindFramebuffer(GL_FRAMEBUFFER, r->world_fbo);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, r->world_color);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, width, height, 0,
+                 GL_RGB, GL_UNSIGNED_SHORT_5_6_5, NULL);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, r->world_color, 0);
+    glBindTexture(GL_TEXTURE_2D, r->atlas_tex);
+    glBindRenderbuffer(GL_RENDERBUFFER, r->world_depth);
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT16, width, height);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, r->world_depth);
+    glBindRenderbuffer(GL_RENDERBUFFER, 0);
+    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) goto fallback;
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    fprintf(stderr, "[Renderer] World %dx%d, HUD %dx%d\n", width, height, CZ_SCREEN_W, CZ_SCREEN_H);
+    return;
+
+fallback:
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    free_world_target(r);
+    fprintf(stderr, "[Renderer] Scaling unavailable at %dx%d; using native resolution\n", width, height);
+}
+
+static void present_world(Renderer *r) {
+    if (!r->scaled_frame) return;
+    r->scaled_frame = false;
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glViewport(0, 0, CZ_SCREEN_W, CZ_SCREEN_H);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_CULL_FACE);
+    glDisable(GL_BLEND);
+    glUseProgram(r->upscale_prog);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, r->world_color);
+    static const GLfloat triangle[] = {-1, -1, 3, -1, -1, 3};
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    glEnableVertexAttribArray((GLuint)r->upscale_pos);
+    glVertexAttribPointer((GLuint)r->upscale_pos, 2, GL_FLOAT, GL_FALSE, 0, triangle);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    glDisableVertexAttribArray((GLuint)r->upscale_pos);
+    glBindTexture(GL_TEXTURE_2D, r->atlas_tex);
+    r->stats.draw_calls++;
+    r->stats.triangles_drawn++;
+}
+
 Renderer *renderer_create(void) {
     Renderer *r = (Renderer *)calloc(1, sizeof(Renderer));
     if (!r) return NULL;
@@ -399,6 +480,8 @@ Renderer *renderer_create(void) {
 void renderer_destroy(Renderer *r) {
     if (!r) return;
     mesher_shutdown();
+    free_world_target(r);
+    if (r->upscale_prog) glDeleteProgram(r->upscale_prog);
     if (r->dyn_vbo) glDeleteBuffers(1, &r->dyn_vbo);
     if (r->chunk_opaque.prog) glDeleteProgram(r->chunk_opaque.prog);
     if (r->chunk_cutout.prog) glDeleteProgram(r->chunk_cutout.prog);
@@ -461,9 +544,24 @@ void renderer_draw_3d_tris(Renderer *r, const RenderVert3D *verts, int vert_coun
     glBindBuffer(GL_ARRAY_BUFFER, 0);
 }
 
-static void draw_block_wireframe(Renderer *r, int32_t bx, int32_t by, int32_t bz) {
-    float x0 = (float)bx - 0.004f, y0 = (float)by - 0.004f, z0 = (float)bz - 0.004f;
-    float x1 = (float)bx + 1.004f, y1 = (float)by + 1.004f, z1 = (float)bz + 1.004f;
+static AABB selection_bounds(const World *w, int32_t x, int32_t y, int32_t z) {
+    AABB box = {x, y, z, x + 1, y + 1, z + 1};
+    BlockId id = world_get_block(w, x, y, z);
+    if (id == BLOCK_DOOR) {
+        const int16_t *b = door_bounds(world_get_meta(w, x, y, z));
+        box.min_x = x + b[0] / 16.0f;
+        box.min_z = z + b[1] / 16.0f;
+        box.max_x = x + b[2] / 16.0f;
+        box.max_z = z + b[3] / 16.0f;
+    } else if (id == BLOCK_BED || block_get_def(id)->shape == RENDER_SHAPE_SLAB) {
+        box.max_y = y + 0.5f;
+    }
+    return box;
+}
+
+static void draw_block_wireframe(Renderer *r, AABB box) {
+    float x0 = box.min_x - 0.004f, y0 = box.min_y - 0.004f, z0 = box.min_z - 0.004f;
+    float x1 = box.max_x + 0.004f, y1 = box.max_y + 0.004f, z1 = box.max_z + 0.004f;
     uint8_t cr = 20, cg = 20, cb = 20, ca = 220;
     float uv = 0.03125f;
     RenderVert3D lines[24] = {
@@ -497,13 +595,14 @@ static void draw_block_wireframe(Renderer *r, int32_t bx, int32_t by, int32_t bz
     glVertexAttribPointer((GLuint)r->b_a_color, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(RenderVert3D), (const void *)20);
     glLineWidth(2.0f);
     glDrawArrays(GL_LINES, 0, 24);
+    r->stats.draw_calls++;
     glDisableVertexAttribArray((GLuint)r->b_a_pos);
     glDisableVertexAttribArray((GLuint)r->b_a_uv);
     glDisableVertexAttribArray((GLuint)r->b_a_color);
     glBindBuffer(GL_ARRAY_BUFFER, 0);
 }
 
-static void draw_crack_overlay(Renderer *r, int32_t bx, int32_t by, int32_t bz, float progress) {
+static void draw_crack_overlay(Renderer *r, AABB box, float progress) {
     int stage = cz_clampi((int)(progress * 10.0f), 0, 9);
     uint8_t tile = (uint8_t)(80 + stage);
     float u0 = (float)(tile % ATLAS_COLS) * 0.0625f;
@@ -511,8 +610,8 @@ static void draw_crack_overlay(Renderer *r, int32_t bx, int32_t by, int32_t bz, 
     float u1 = u0 + 0.0625f;
     float v1 = v0 + 0.0625f;
 
-    float x0 = (float)bx - 0.005f, y0 = (float)by - 0.005f, z0 = (float)bz - 0.005f;
-    float x1 = (float)bx + 1.005f, y1 = (float)by + 1.005f, z1 = (float)bz + 1.005f;
+    float x0 = box.min_x - 0.005f, y0 = box.min_y - 0.005f, z0 = box.min_z - 0.005f;
+    float x1 = box.max_x + 0.005f, y1 = box.max_y + 0.005f, z1 = box.max_z + 0.005f;
 
     float xs[2] = {x0, x1}, ys[2] = {y0, y1}, zs[2] = {z0, z1};
     static const int f[6][4][3] = {
@@ -848,7 +947,15 @@ void renderer_begin_frame(Renderer *r, GameState *gs) {
     if (!r) return;
     memset(&r->stats, 0, sizeof(r->stats));
 
-    glViewport(0, 0, CZ_SCREEN_W, CZ_SCREEN_H);
+    bool draw_world = gs && gs->world && gs->ui.screen != SCREEN_TITLE && gs->ui.screen != SCREEN_NEW_WORLD;
+    if (draw_world) configure_world_target(r);
+    r->scaled_frame = draw_world && r->world_fbo != 0;
+    if (r->scaled_frame) {
+        glBindFramebuffer(GL_FRAMEBUFFER, r->world_fbo);
+        glViewport(0, 0, r->world_w, r->world_h);
+    } else {
+        glViewport(0, 0, CZ_SCREEN_W, CZ_SCREEN_H);
+    }
 
     if (gs && gs->world) {
         sky_compute_colors(gs->world->time_of_day, &r->sky);
@@ -904,18 +1011,25 @@ void renderer_render_world(Renderer *r, GameState *gs) {
             if (c->light_dirty) {
                 lighting_compute_chunk(w, c);
             }
-            float cx_mid = (float)(c->cx * CHUNK_W + 8);
-            float cz_mid = (float)(c->cz * CHUNK_D + 8);
-            float dx = cx_mid - p->x, dz = cz_mid - p->z;
+            if (abs(c->cx - w->center_cx) > r->radius || abs(c->cz - w->center_cz) > r->radius) continue;
+            RenderChunkData *data = c->render_data;
+            float x = (float)(c->cx * CHUNK_W), z = (float)(c->cz * CHUNK_D);
+            float dx = x + 8 - p->x, dz = z + 8 - p->z;
             float d2 = dx * dx + dz * dz;
             for (int s = 0; s < CHUNK_SECTIONS; s++) {
-                if (c->section_dirty[s]) {
-                    if (d2 < best_dist_sq) {
-                        best_dist_sq = d2;
-                        best_c = c;
-                        best_sec = s;
-                    }
-                    break;
+                const SectionMesh *sm = data ? &data->sections[s] : NULL;
+                bool refresh_ao = sm && sm->built && sm->ao != r->ao && !c->section_empty[s];
+                if (!c->section_dirty[s] && !refresh_ao) continue;
+                float y = (float)(s * SECTION_H);
+                float dy = y + 8 - r->cam.y;
+                float score = d2 + dy * dy;
+                if (score >= best_dist_sq) continue;
+                if (!aabb_in_frustum(&r->cam, x, y, z, x + CHUNK_W, y + SECTION_H, z + CHUNK_D))
+                    score += 4096.0f;
+                if (score < best_dist_sq) {
+                    best_dist_sq = score;
+                    best_c = c;
+                    best_sec = s;
                 }
             }
         }
@@ -930,7 +1044,7 @@ void renderer_render_world(Renderer *r, GameState *gs) {
         float ox, oy, oz;
         float dist_sq;
     } VisibleSec;
-    VisibleSec vis[512];
+    VisibleSec vis[WORLD_MAX_CHUNKS * CHUNK_SECTIONS];
     int vis_cnt = 0;
 
     for (int i = 0; i < WORLD_MAX_CHUNKS; i++) {
@@ -948,13 +1062,11 @@ void renderer_render_world(Renderer *r, GameState *gs) {
         for (int s = 0; s < CHUNK_SECTIONS; s++) {
             if (c->section_empty[s]) continue;
             SectionMesh *sm = &rcd->sections[s];
-            if (!sm->built || (sm->opaque_quads == 0 && sm->trans_quads == 0)) continue;
+            if (!sm->built || !(sm->quads[MESH_OPAQUE] || sm->quads[MESH_CUTOUT] || sm->quads[MESH_BLEND])) continue;
             float oy = (float)(s * SECTION_H);
             if (!aabb_in_frustum(&r->cam, ox, oy, oz, ox + 16.0f, oy + 16.0f, oz + 16.0f)) continue;
-            if (vis_cnt < 512) {
-                float dy = (oy + 8.0f) - r->cam.y;
-                vis[vis_cnt++] = (VisibleSec){sm, ox, oy, oz, d2_xz + dy * dy};
-            }
+            float dy = (oy + 8.0f) - r->cam.y;
+            vis[vis_cnt++] = (VisibleSec){sm, ox, oy, oz, d2_xz + dy * dy};
         }
     }
 
@@ -983,10 +1095,17 @@ void renderer_render_world(Renderer *r, GameState *gs) {
     glBindTexture(GL_TEXTURE_2D, r->atlas_tex);
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, mesher_get_quad_ibo());
 
-    for (GLuint a = 0; a < 6; a++) glEnableVertexAttribArray(a);
-
-    for (int pass = 0; pass < 2; pass++) {
-        ChunkProg *cp = (pass == 0) ? &r->chunk_opaque : &r->chunk_cutout;
+    r->stats.sections_drawn = vis_cnt;
+    for (int pass = 0; pass < MESH_PASSES; pass++) {
+        if (pass == MESH_BLEND) {
+            /* Draw entities behind glass and water before compositing those surfaces. */
+            glEnable(GL_CULL_FACE);
+            glEnable(GL_BLEND);
+            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+            entity_render_visible(r, gs, r->sky.sky_brightness, &r->cam);
+        }
+        for (GLuint a = 0; a < 6; a++) glEnableVertexAttribArray(a);
+        ChunkProg *cp = (pass == MESH_OPAQUE) ? &r->chunk_opaque : &r->chunk_cutout;
         glUseProgram(cp->prog);
         glUniformMatrix4fv(cp->u_vp, 1, GL_FALSE, r->cam.vp.m);
         glUniform1i(cp->u_atlas, 0);
@@ -997,19 +1116,18 @@ void renderer_render_world(Renderer *r, GameState *gs) {
         glUniform1f(cp->u_fog_end, fog_end);
         glUniform3f(cp->u_cam_pos, r->cam.x, r->cam.y, r->cam.z);
 
-        if (pass == 0) {
+        if (pass == MESH_OPAQUE) {
             glDisable(GL_BLEND);
             glEnable(GL_CULL_FACE);
         } else {
-            glEnable(GL_BLEND);
-            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
             glDisable(GL_CULL_FACE);
+            if (pass == MESH_BLEND) glDepthMask(GL_FALSE);
         }
 
         for (int i = 0; i < vis_cnt; i++) {
-            const VisibleSec *vs = &vis[i];
-            uint16_t quads = (pass == 0) ? vs->sm->opaque_quads : vs->sm->trans_quads;
-            GLuint vbo = (pass == 0) ? vs->sm->opaque_vbo : vs->sm->trans_vbo;
+            const VisibleSec *vs = &vis[pass == MESH_BLEND ? vis_cnt - 1 - i : i];
+            uint16_t quads = vs->sm->quads[pass];
+            GLuint vbo = vs->sm->vbo[pass];
             if (quads == 0 || vbo == 0) continue;
 
             glUniform3f(cp->u_sec_origin, vs->ox, vs->oy, vs->oz);
@@ -1022,27 +1140,23 @@ void renderer_render_world(Renderer *r, GameState *gs) {
             glVertexAttribPointer(5, 4, GL_UNSIGNED_BYTE, GL_TRUE,  sizeof(ChunkVertex), (const void *)12);
 
             glDrawElements(GL_TRIANGLES, quads * 6, GL_UNSIGNED_SHORT, 0);
-            if (pass == 0) r->stats.sections_drawn++;
             r->stats.draw_calls++;
             r->stats.triangles_drawn += quads * 2;
         }
     }
 
+    glDepthMask(GL_TRUE);
     for (GLuint a = 0; a < 6; a++) glDisableVertexAttribArray(a);
     glBindBuffer(GL_ARRAY_BUFFER, 0);
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
     glEnable(GL_CULL_FACE);
 
-    /* 4. Entities, Dropped Items, Projectiles, Primed TNT, Particles */
-    glEnable(GL_BLEND);
-    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-    entity_render_all(r, gs, r->sky.sky_brightness);
-
     /* 5. Block Selection Wireframe & Breaking Crack Overlay */
     if (p->target.hit) {
-        draw_block_wireframe(r, p->target.bx, p->target.by, p->target.bz);
+        AABB box = selection_bounds(w, p->target.bx, p->target.by, p->target.bz);
+        draw_block_wireframe(r, box);
         if (p->breaking && p->break_progress > 0.0f) {
-            draw_crack_overlay(r, p->target.bx, p->target.by, p->target.bz, p->break_progress);
+            draw_crack_overlay(r, box, p->break_progress);
         }
     }
 
@@ -1051,7 +1165,7 @@ void renderer_render_world(Renderer *r, GameState *gs) {
 }
 
 void renderer_end_frame(Renderer *r) {
-    (void)r;
+    if (r) present_world(r);
 }
 
 /* ==================== 2D UI Batch Renderer ==================== */
@@ -1091,6 +1205,7 @@ static void flush_2d(Renderer *r) {
 
 void renderer_begin_2d(Renderer *r) {
     if (!r) return;
+    present_world(r);
     r->in_2d = true;
     r->ui_vert_count = 0;
     glDisable(GL_DEPTH_TEST);

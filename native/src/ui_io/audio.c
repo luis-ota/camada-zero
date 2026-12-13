@@ -2,6 +2,7 @@
 #include <SDL2/SDL.h>
 #include <math.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 
 #define AUDIO_SAMPLE_RATE 22050
@@ -133,6 +134,8 @@ static void music_trigger_piano(int midi_note, float amp, float decay_sec) {
             slot = i;
             break;
         }
+        /* Reserve newly triggered notes while the rest of their chord starts. */
+        if (g_music.piano[i].attack < 1.0f) continue;
         float cur = g_music.piano[i].env * g_music.piano[i].amp;
         if (cur < quietest) {
             quietest = cur;
@@ -467,11 +470,16 @@ static float synth_sfx_voice(SfxVoice *v, float dt) {
             break;
     }
 
-    return sample * v->volume;
+    float release = cz_clampf((v->duration - t) * 400.0f, 0.0f, 1.0f);
+    return sample * v->volume * release;
 }
 
 static void audio_callback(void *userdata, Uint8 *stream, int len) {
     (void)userdata;
+    if (g_master_vol <= 0.0f) {
+        memset(stream, 0, (size_t)len);
+        return;
+    }
     int16_t *out = (int16_t *)stream;
     int samples = len / (int)sizeof(int16_t);
     const float dt = 1.0f / (float)AUDIO_SAMPLE_RATE;
@@ -502,6 +510,7 @@ static void audio_callback(void *userdata, Uint8 *stream, int len) {
 }
 
 void audio_init(void) {
+    if (g_dev) return;
     memset(g_voices, 0, sizeof(g_voices));
     g_dc_prev_in = 0.0f;
     g_dc_prev_out = 0.0f;
@@ -513,6 +522,7 @@ void audio_init(void) {
 
     if ((SDL_WasInit(SDL_INIT_AUDIO) & SDL_INIT_AUDIO) == 0) {
         if (SDL_InitSubSystem(SDL_INIT_AUDIO) != 0) {
+            fprintf(stderr, "Audio unavailable: %s\n", SDL_GetError());
             return;
         }
     }
@@ -522,12 +532,19 @@ void audio_init(void) {
     want.freq = AUDIO_SAMPLE_RATE;
     want.format = AUDIO_S16SYS;
     want.channels = 1;
+#ifdef CZ_PLATFORM_R36S
+    /* Give ALSA extra headroom while the world is streaming. */
+    want.samples = 1024;
+#else
     want.samples = 512;
+#endif
     want.callback = audio_callback;
 
     g_dev = SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
     if (g_dev != 0) {
         SDL_PauseAudioDevice(g_dev, 0);
+    } else {
+        fprintf(stderr, "Audio device unavailable: %s\n", SDL_GetError());
     }
 }
 
@@ -539,7 +556,14 @@ void audio_shutdown(void) {
 }
 
 void audio_set_master_volume(float vol) {
+    if (g_dev) SDL_LockAudioDevice(g_dev);
     g_master_vol = cz_clampf(vol, 0.0f, 1.0f);
+    if (g_master_vol <= 0.001f) {
+        g_master_vol = 0.0f;
+        memset(g_voices, 0, sizeof(g_voices));
+        g_dc_prev_in = g_dc_prev_out = 0.0f;
+    }
+    if (g_dev) SDL_UnlockAudioDevice(g_dev);
 }
 
 void audio_play(SfxId sfx, float volume) {

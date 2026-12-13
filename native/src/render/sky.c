@@ -108,7 +108,6 @@ static void push_celestial_quad(RenderVert3D *buf, int *cnt, int max_v,
     RenderVert3D v2 = mk_sky_v(cx + ax, cy + ay, cz + az + bz, r, g, b, a);
     RenderVert3D v3 = mk_sky_v(cx - ax, cy - ay, cz - az + bz, r, g, b, a);
     push_quad3d(buf, cnt, max_v, v0, v1, v2, v3);
-    push_quad3d(buf, cnt, max_v, v0, v3, v2, v1);
 }
 
 /* Emit a thick 3D volumetric shaded cloud box */
@@ -212,7 +211,6 @@ void sky_render(Renderer *r, const Camera *cam, const SkyColors *sc,
             RenderVert3D s2 = mk_sky_v(sx + sz_s, sy + sz_s, sz + sz_s, sr_c, sg_c, sb_c, sa);
             RenderVert3D s3 = mk_sky_v(sx - sz_s, sy + sz_s, sz + sz_s, sr_c, sg_c, sb_c, sa);
             push_quad3d(s_sky_buf, &cnt, max_v, s0, s1, s2, s3);
-            push_quad3d(s_sky_buf, &cnt, max_v, s0, s3, s2, s1);
         }
     }
 
@@ -294,7 +292,6 @@ void sky_render(Renderer *r, const Camera *cam, const SkyColors *sc,
     glEnable(GL_DEPTH_TEST);
     glDepthMask(GL_TRUE);
     glEnable(GL_CULL_FACE);
-    glClear(GL_DEPTH_BUFFER_BIT);
     renderer_draw_3d_tris(r, s_sky_buf, cnt);
     glClear(GL_DEPTH_BUFFER_BIT);
 }

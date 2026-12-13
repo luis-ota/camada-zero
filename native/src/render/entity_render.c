@@ -470,14 +470,25 @@ static void render_mob(Renderer *r, const Mob *m, float sky_bright) {
     }
 }
 
-void entity_render_all(Renderer *r, const GameState *gs, float sky_brightness) {
+static bool visible(const Camera *cam, float x, float y, float z, float radius) {
+    if (!cam) return true;
+    for (int i = 0; i < 6; i++) {
+        const float *p = cam->frustum[i];
+        if (x * p[0] + y * p[1] + z * p[2] + p[3] < -radius) return false;
+    }
+    return true;
+}
+
+void entity_render_visible(Renderer *r, const GameState *gs, float sky_brightness,
+                           const Camera *cam) {
     if (!gs) return;
     s_ent_cnt = 0;
 
     /* 1. Mobs */
     for (int i = 0; i < MAX_MOBS; i++) {
-        if (gs->mobs[i].active) {
-            render_mob(r, &gs->mobs[i], sky_brightness);
+        const Mob *m = &gs->mobs[i];
+        if (m->active && visible(cam, m->x, m->y + 1.0f, m->z, 2.5f)) {
+            render_mob(r, m, sky_brightness);
         }
     }
 
@@ -485,7 +496,7 @@ void entity_render_all(Renderer *r, const GameState *gs, float sky_brightness) {
     uint8_t ilum = (uint8_t)(cz_clampf(sky_brightness, 0.35f, 1.0f) * 255.0f);
     for (int i = 0; i < MAX_DROPPED_ITEMS; i++) {
         const DroppedItem *d = &gs->dropped_items[i];
-        if (!d->active) continue;
+        if (!d->active || !visible(cam, d->x, d->y + 0.16f, d->z, 0.32f)) continue;
         float bob = sinf(gs->total_time * 3.5f + (float)i) * 0.07f;
         float rot = gs->total_time * 1.8f + (float)i;
         const ItemDef *idef = item_get_def(d->stack.id);
@@ -502,7 +513,7 @@ void entity_render_all(Renderer *r, const GameState *gs, float sky_brightness) {
     /* 3. Projectiles (Arrows) */
     for (int i = 0; i < MAX_PROJECTILES; i++) {
         const Projectile *p = &gs->projectiles[i];
-        if (!p->active) continue;
+        if (!p->active || !visible(cam, p->x, p->y, p->z, 0.3f)) continue;
         float yaw = atan2f(p->vx, p->vz);
         push_voxel_box(r, p->x, p->y, p->z, yaw,
                        0, 0, 0, 0,
@@ -513,7 +524,7 @@ void entity_render_all(Renderer *r, const GameState *gs, float sky_brightness) {
     /* 4. Primed TNT */
     for (int i = 0; i < MAX_TNT_PRIMED; i++) {
         const PrimedTNT *t = &gs->primed_tnt[i];
-        if (!t->active) continue;
+        if (!t->active || !visible(cam, t->x, t->y + 0.5f, t->z, 0.9f)) continue;
         bool flash = (((int)(t->fuse * 8.0f)) % 2) == 0;
         push_voxel_box(r, t->x, t->y + 0.5f, t->z, 0,
                        0, 0, 0, 0,
@@ -524,7 +535,7 @@ void entity_render_all(Renderer *r, const GameState *gs, float sky_brightness) {
     /* 5. Particles */
     for (int i = 0; i < MAX_PARTICLES; i++) {
         const Particle *p = &gs->particles[i];
-        if (!p->active) continue;
+        if (!p->active || !visible(cam, p->x, p->y, p->z, 1.74f * p->size)) continue;
         float s = p->size;
         push_voxel_box(r, p->x, p->y, p->z, 0,
                        0, 0, 0, 0,
@@ -533,4 +544,9 @@ void entity_render_all(Renderer *r, const GameState *gs, float sky_brightness) {
     }
 
     flush_ent_buf(r);
+}
+
+/* The software renderer has its own projection and clipping. */
+void entity_render_all(Renderer *r, const GameState *gs, float sky_brightness) {
+    entity_render_visible(r, gs, sky_brightness, NULL);
 }

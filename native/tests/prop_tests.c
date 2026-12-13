@@ -59,26 +59,6 @@ double platform_get_time_sec(void) {
     return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
 }
 
-void game_start_new_world(GameState *gs, uint32_t seed, GameMode mode, Difficulty diff) {
-    if (gs->world) { world_destroy(gs->world); gs->world = NULL; }
-    gs->mode = mode;
-    gs->difficulty = diff;
-    gs->world = world_create(seed, gs->save_dir);
-    float sx = 0.5f, sy = 64.0f, sz = 0.5f;
-    worldgen_find_spawn(gs->world, &sx, &sy, &sz);
-    world_update_streaming(gs->world, sx, sz, 2);
-    player_init(&gs->player, sx, sy, sz, mode);
-    gs->ui.screen = SCREEN_PLAYING;
-}
-bool game_load_existing_world(GameState *gs) { (void)gs; return false; }
-void game_save_world(GameState *gs) {
-    if (gs && gs->world) world_save_all(gs->world, &gs->player, sizeof(gs->player));
-}
-void game_return_to_title(GameState *gs, bool save_first) {
-    if (save_first) game_save_world(gs);
-    if (gs->world) { world_destroy(gs->world); gs->world = NULL; }
-    gs->ui.screen = SCREEN_TITLE;
-}
 
 /* -------------------------------------------------------------------------
  * Deterministic PRNG & test harness
@@ -267,7 +247,7 @@ static void prop_save_load_roundtrip(void) {
 
     char cmd[256];
     snprintf(cmd, sizeof(cmd), "rm -rf %s", tmp_dir);
-    (void)system(cmd);
+    PROP_ASSERT(system(cmd) == 0, "Clean up roundtrip worlds");
 }
 
 /* -------------------------------------------------------------------------
@@ -470,8 +450,19 @@ static void prop_crafting_conservation(void) {
                 expected_ok = false;
             }
         }
+        Inventory preview = inv;
+        if (expected_ok) {
+            for (int k = 0; k < r->num_ingredients; k++)
+                inventory_remove_item(&preview, r->ingredients[k].item, r->ingredients[k].count);
+            int capacity = 0, limit = item_get_def(r->output_item)->max_stack;
+            for (int k = 0; k < INV_TOTAL_SLOTS; k++) {
+                if (!preview.slots[k].count) capacity += limit;
+                else if (preview.slots[k].id == r->output_item) capacity += limit - preview.slots[k].count;
+            }
+            expected_ok = capacity >= r->output_count;
+        }
         PROP_ASSERT(crafting_can_craft(&inv, r, at_table) == expected_ok,
-                    "crafting_can_craft matches exact ingredient & table check");
+                    "Crafting checks ingredients, table and output space");
 
         if (expected_ok) {
             int before_in[MAX_RECIPE_INGREDIENTS];
@@ -481,6 +472,7 @@ static void prop_crafting_conservation(void) {
             int before_out = inventory_count_item(&inv, r->output_item);
 
             bool crafted = crafting_execute(&inv, r, at_table);
+            PROP_ASSERT(crafted, "Advertised recipes succeed");
             if (crafted) {
                 for (int k = 0; k < r->num_ingredients; k++) {
                     int after_in = inventory_count_item(&inv, r->ingredients[k].item);
@@ -488,7 +480,7 @@ static void prop_crafting_conservation(void) {
                     PROP_ASSERT(diff >= 0, "Ingredients never underflow");
                 }
                 int after_out = inventory_count_item(&inv, r->output_item);
-                PROP_ASSERT(after_out >= before_out, "Output item added");
+                PROP_ASSERT(after_out == before_out + r->output_count, "Exact recipe yield");
             }
         }
 
@@ -552,13 +544,19 @@ static void prop_villages_and_structures(void) {
             }
         }
 
-        int torches = 0, chests = 0, glass_or_craft = 0;
+        int torches = 0, chests = 0, glass_or_craft = 0, doors = 0;
         for (int cx = 1; cx <= 3; cx++) {
             for (int cz = 1; cz <= 3; cz++) {
                 Chunk *c = world_get_chunk(w, cx, cz);
                 PROP_ASSERT(c != NULL && c->generated, "Village chunk generated");
                 for (int i = 0; i < CHUNK_VOLUME; i++) {
                     uint8_t b = c->blocks[i];
+                    if (b == BLOCK_DOOR) {
+                        int partner = i + ((c->meta[i] & 8) ? -256 : 256);
+                        PROP_ASSERT((unsigned)partner < CHUNK_VOLUME && c->blocks[partner] == BLOCK_DOOR &&
+                                    (c->meta[i] ^ c->meta[partner]) == 8, "Paired village door panels");
+                        doors++;
+                    }
                     if (b == BLOCK_TORCH) torches++;
                     else if (b == BLOCK_CHEST) chests++;
                     else if (b == BLOCK_GLASS || b == BLOCK_CRAFTING_TABLE || b == BLOCK_FURNACE || b == BLOCK_WHEAT) {
@@ -569,6 +567,7 @@ static void prop_villages_and_structures(void) {
         }
 
         PROP_ASSERT(torches > 0, "Spawn-region village contains torches");
+        PROP_ASSERT(doors >= 2, "Village has a complete doorway");
         PROP_ASSERT(chests > 0, "Spawn-region village contains at least 1 loot chest");
         PROP_ASSERT(glass_or_craft > 0, "Spawn-region village contains windows/crafting/furnace/wheat");
 
@@ -947,6 +946,129 @@ static void prop_item_placement_rules(void) {
     world_destroy(w);
 }
 
+static void prop_interactions(void) {
+    GameState gs = {.difficulty = DIFF_NORMAL};
+    World *w = gs.world = world_create(871, NULL);
+    wait_chunk_ready(w, 0, 0);
+    player_init(&gs.player, 5.5f, 110, 8.5f, GAMEMODE_SURVIVAL);
+    gs.player.yaw = M_PI / 2;
+    gs.player.inv.slots[0] = (ItemStack){ITEM_BOW, 1, 10};
+    gs.input.down[ACT_L1] = gs.input.pressed[ACT_L1] = true;
+    world_set_block(w, 8, 110, 8, BLOCK_DOOR, 1);
+    world_set_block(w, 8, 111, 8, BLOCK_DOOR, 9);
+    gameplay_update_interaction(&gs, .016f);
+    PROP_ASSERT(world_get_meta(w, 8, 110, 8) == 5 && world_get_meta(w, 8, 111, 8) == 13,
+                "Use on top opens both halves even with bow equipped");
+    gs.input.pressed[ACT_L1] = false;
+    gameplay_update_interaction(&gs, .016f);
+    PROP_ASSERT(world_get_meta(w, 8, 110, 8) == 5, "Holding use does not toggle repeatedly");
+    world_set_block(w, 8, 111, 8, BLOCK_AIR, 0);
+    world_set_block(w, 8, 110, 8, BLOCK_BED, 0);
+    gs.player.inv.slots[0] = (ItemStack){ITEM_BREAD, 2, 0};
+    gs.player.hunger = 5;
+    gs.player.pitch = -.44f;
+    gs.input.pressed[ACT_L1] = true;
+    w->time_of_day = .7f;
+    w->day_count = 3;
+    gameplay_update_interaction(&gs, .016f);
+    PROP_ASSERT(w->day_count == 4 && w->time_of_day < .1f, "Use bed at night skips to morning");
+    player_respawn(&gs);
+    PROP_ASSERT(gs.player.x == 8.5f && gs.player.y == 110.5f, "Respawn on the mattress");
+    world_destroy(w);
+}
+
+static void prop_wall_occlusion(void) {
+    World *w = world_create(421337, NULL);
+    wait_chunk_ready(w, 0, 0);
+    w->time_of_day = .7f;
+    for (int x = 3; x <= 12; x++)
+        for (int z = 4; z <= 12; z++) {
+            world_set_block(w, x, 109, z, BLOCK_STONE, 0);
+            if (x == 8) for (int y = 110; y < 114; y++) world_set_block(w, x, y, z, BLOCK_STONE, 0);
+        }
+    for (MobType type = MOB_ZOMBIE; type <= MOB_SPIDER; type++) {
+        GameState gs = {.world = w, .difficulty = DIFF_NORMAL};
+        player_init(&gs.player, 7.66f, 110, 8.5f, GAMEMODE_SURVIVAL);
+        gs.player.yaw = M_PI / 2;
+        int idx = mobs_spawn(&gs, type, type == MOB_SKELETON ? 12.f : 9.34f, 110, 8.5f);
+        PROP_ASSERT(idx >= 0, "Spawn hostile behind wall");
+        Mob *m = &gs.mobs[idx];
+        m->on_ground = true;
+        PROP_ASSERT(!combat_player_melee_attack(&gs), "Cannot hit a mob through stone");
+        for (int i = 0; i < 45; i++) {
+            mobs_update(&gs, .04f);
+            PROP_ASSERT(m->ai_state != MOB_AI_ATTACK && m->ai_state != MOB_AI_CHASE &&
+                        m->ai_state != MOB_AI_FUSE && gs.player.health == 20,
+                        "Hostile cannot see, prime or strike through wall");
+            for (int j = 0; j < MAX_PROJECTILES; j++)
+                PROP_ASSERT(!gs.projectiles[j].active, "No shots through cover");
+        }
+    }
+    world_destroy(w);
+}
+
+static void prop_session_resume(void) {
+    GameState gs = {0};
+    strcpy(gs.save_dir, "/tmp/cz-session-XXXXXX");
+    PROP_ASSERT(mkdtemp(gs.save_dir), "Disposable save directory");
+    gs.settings.render_distance = 2;
+    game_start_new_world(&gs, 314159, GAMEMODE_SURVIVAL, DIFF_HARD);
+    gs.world->tick_count = 123456;
+    gs.player.spawn_x = 6.5f;
+    gs.player.spawn_z = 6.5f;
+    gs.player.spawn_y = 110;
+    wait_chunk_ready(gs.world, 0, 0);
+    world_set_block(gs.world, 6, 109, 6, BLOCK_STONE, 0);
+    gs.player.health = 0;
+    gs.dropped_items[0] = (DroppedItem){.active = true, .x = 9, .y = 100, .stack = {ITEM_DIAMOND, 7, 0}};
+    game_return_to_title(&gs, true);
+    PROP_ASSERT(!gs.world && game_load_existing_world(&gs), "Reload game save");
+    PROP_ASSERT(gs.player.x == 6.5f && gs.player.health == 20 && gs.world->tick_count == 123456 &&
+                gs.dropped_items[0].active && gs.dropped_items[0].stack.count == 7,
+                "Save preserves death drops, respawn and world ticks");
+    game_return_to_title(&gs, false);
+    char chunk[320];
+    snprintf(chunk, sizeof(chunk), "%s/chunks/c_0_0.dat", gs.save_dir);
+    PROP_ASSERT(truncate(chunk, 10) == 0, "Simulate a truncated player chunk");
+    PROP_ASSERT(!game_load_existing_world(&gs) && !gs.world, "Reject missing terrain under player");
+    game_start_new_world(&gs, 314160, GAMEMODE_CREATIVE, DIFF_PEACEFUL);
+    wait_chunk_ready(gs.world, 0, 0);
+    PROP_ASSERT(world_get_chunk(gs.world, 0, 0) && world_get_block(gs.world, 6, 109, 6) == BLOCK_AIR,
+                "A different seed does not inherit corrupt terrain");
+    game_return_to_title(&gs, false);
+    char cmd[300];
+    snprintf(cmd, sizeof(cmd), "rm -rf -- %s", gs.save_dir);
+    PROP_ASSERT(system(cmd) == 0, "Clean up disposable world");
+}
+
+static void prop_container_limits(void) {
+    Inventory inv = {0};
+    for (int i = 0; i < INV_TOTAL_SLOTS; i++) inv.slots[i] = (ItemStack){ITEM_APPLE,64,0};
+    inv.slots[0].count = 63;
+    PROP_ASSERT(!inventory_add_item(&inv, ITEM_APPLE, 2, 0) && inv.slots[0].count == 63,
+                "Failed inventory add is atomic");
+    BlockEntity chest = {.type = BE_CHEST, .active = true};
+    chest.data.chest.slots[1] = (ItemStack){ITEM_APPLE,3,0};
+    PROP_ASSERT(container_quick_move(&chest, &inv, 1) && inv.slots[0].count == 64 &&
+                chest.data.chest.slots[1].count == 2, "Quick transfer preserves overflow");
+    GameState gs = {.world = world_create(137, NULL)};
+    wait_chunk_ready(gs.world, 0, 0);
+    world_set_block(gs.world, 3, 108, 4, BLOCK_FURNACE, 0);
+    dynamics_try_interact_block(&gs, 3, 108, 4);
+    BlockEntity *be = world_get_block_entity(gs.world, 3, 108, 4);
+    PROP_ASSERT(be && gs.ui.screen == SCREEN_FURNACE, "Open furnace");
+    be->data.furnace.input = (ItemStack){(ItemId)BLOCK_IRON_ORE,1,0};
+    be->data.furnace.fuel = (ItemStack){ITEM_BUCKET_LAVA,1,0};
+    be->data.furnace.output = (ItemStack){ITEM_IRON_INGOT,64,0};
+    furnaces_update(&gs, .05f);
+    PROP_ASSERT(be->data.furnace.fuel.id == ITEM_BUCKET_LAVA, "Full output preserves fuel");
+    be->data.furnace.output.count = 63;
+    for (int i = 0; i < 200; i++) furnaces_update(&gs, .05f);
+    PROP_ASSERT(be->data.furnace.output.count == 64 && !be->data.furnace.input.count &&
+                be->data.furnace.fuel.id == ITEM_BUCKET_EMPTY, "Smelt in menu and return bucket");
+    world_destroy(gs.world);
+}
+
 int main(void) {
     double t0 = platform_get_time_sec();
     blocks_init();
@@ -996,7 +1118,15 @@ int main(void) {
     prop_item_placement_rules();
     printf("PASS prop_item_placement_rules\n");
 
+    prop_interactions();
+    printf("PASS prop_interactions (L1 door, sleep and respawn)\n");
+    prop_wall_occlusion();
+    printf("PASS prop_wall_occlusion (all hostile types)\n");
+    prop_session_resume();
+    printf("PASS prop_session_resume\n");
+    prop_container_limits();
+    printf("PASS prop_container_limits\n");
     double elapsed = platform_get_time_sec() - t0;
-    printf("ALL 15 PROPERTY SUITES PASSED (%d assertions) in %.3fs\n", g_checks, elapsed);
+    printf("ALL 19 PROPERTY SUITES PASSED (%d assertions) in %.3fs\n", g_checks, elapsed);
     return 0;
 }

@@ -1,5 +1,5 @@
 #include "core/gameplay_api.h"
-#include "core/game.h"
+#include "mobs/collision.h"
 #include <math.h>
 #include <string.h>
 
@@ -22,61 +22,6 @@ static AABB player_make_aabb(float x, float y, float z, float height) {
         x - PLAYER_HALF_W, y, z - PLAYER_HALF_W,
         x + PLAYER_HALF_W, y + height, z + PLAYER_HALF_W
     };
-}
-
-static bool block_get_collision_box(const World *w, int32_t bx, int32_t by, int32_t bz, AABB *out_box) {
-    if (by < 0) {
-        *out_box = (AABB){(float)bx, (float)by, (float)bz, (float)(bx + 1), (float)(by + 1), (float)(bz + 1)};
-        return true;
-    }
-    if (by >= CHUNK_H) return false;
-
-    BlockId id = world_get_block(w, bx, by, bz);
-    if (!block_is_solid(id)) return false;
-
-    /* Open doors allow passage */
-    if (id == BLOCK_DOOR && (world_get_meta(w, bx, by, bz) & 0x04) != 0) {
-        return false;
-    }
-
-    const BlockDef *def = block_get_def(id);
-    float min_x = (float)bx, min_y = (float)by, min_z = (float)bz;
-    float max_x = (float)(bx + 1), max_y = (float)(by + 1), max_z = (float)(bz + 1);
-
-    if (def->shape == RENDER_SHAPE_SLAB || def->shape == RENDER_SHAPE_BED) {
-        max_y = (float)by + 0.5f;
-    } else if (def->shape == RENDER_SHAPE_SNOW_LAYER) {
-        max_y = (float)by + 0.125f;
-    } else if (def->shape == RENDER_SHAPE_CACTUS) {
-        min_x += 0.0625f;
-        max_x -= 0.0625f;
-        min_z += 0.0625f;
-        max_z -= 0.0625f;
-    }
-
-    *out_box = (AABB){min_x, min_y, min_z, max_x, max_y, max_z};
-    return true;
-}
-
-static bool world_aabb_collides(const World *w, AABB box) {
-    int32_t x0 = cz_floori(box.min_x);
-    int32_t y0 = cz_floori(box.min_y);
-    int32_t z0 = cz_floori(box.min_z);
-    int32_t x1 = cz_floori(box.max_x - 0.0001f);
-    int32_t y1 = cz_floori(box.max_y - 0.0001f);
-    int32_t z1 = cz_floori(box.max_z - 0.0001f);
-
-    for (int32_t by = y0; by <= y1; by++) {
-        for (int32_t bz = z0; bz <= z1; bz++) {
-            for (int32_t bx = x0; bx <= x1; bx++) {
-                AABB blk;
-                if (block_get_collision_box(w, bx, by, bz, &blk)) {
-                    if (aabb_intersects(box, blk)) return true;
-                }
-            }
-        }
-    }
-    return false;
 }
 
 static bool player_has_ground_support(const World *w, float x, float y, float z) {
@@ -156,15 +101,15 @@ void player_add_xp(Player *p, int xp) {
     }
 }
 
-void player_damage(GameState *gs, float amount, float kb_x, float kb_y, float kb_z) {
+static void apply_damage(GameState *gs, float amount, float kb_x, float kb_y, float kb_z, bool armor_applies) {
     if (!gs || !gs->world) return;
     Player *p = &gs->player;
     if (p->dead || gs->mode == GAMEMODE_CREATIVE || amount <= 0.0f) return;
     if (p->invuln_timer > 0.0f) return;
 
-    int def = player_get_armor_defense(p);
+    int def = armor_applies ? player_get_armor_defense(p) : 0;
     float reduced = amount * (1.0f - (float)def * 0.04f);
-    if (reduced < 0.5f) reduced = 0.5f;
+    if (reduced < 0.5f && amount >= 0.5f) reduced = 0.5f;
 
     /* Damage equipped armor pieces */
     if (def > 0) {
@@ -184,6 +129,7 @@ void player_damage(GameState *gs, float amount, float kb_x, float kb_y, float kb
     p->hurt_flash = 0.35f;
     p->vx += kb_x;
     p->vy += kb_y;
+    if (p->vy > 0.0f) p->on_ground = false;
     p->vz += kb_z;
     audio_play(SFX_HURT, gs->settings.sfx_volume);
 
@@ -212,6 +158,10 @@ void player_damage(GameState *gs, float amount, float kb_x, float kb_y, float kb
     }
 }
 
+void player_damage(GameState *gs, float amount, float kb_x, float kb_y, float kb_z) {
+    apply_damage(gs, amount, kb_x, kb_y, kb_z, true);
+}
+
 void player_respawn(GameState *gs) {
     if (!gs) return;
     Player *p = &gs->player;
@@ -225,12 +175,27 @@ void player_respawn(GameState *gs) {
     p->invuln_timer = 1.0f;
     p->hurt_flash = 0.0f;
     p->fall_distance = 0.0f;
+    p->regen_timer = p->step_dist = 0.0f;
+    p->bow_charge = p->eat_timer = p->swing_timer = 0.0f;
+    p->place_cooldown = p->attack_cooldown = p->fly_tap_timer = 0.0f;
+    p->breaking = p->on_ground = p->flying = p->sprinting = p->sneaking = false;
+    p->in_water = p->head_underwater = p->in_lava = false;
+    p->break_progress = p->break_time_needed = 0.0f;
+    p->target = (RaycastHit){0};
     p->vx = 0.0f;
     p->vy = 0.0f;
     p->vz = 0.0f;
     p->x = p->spawn_x;
     p->y = p->spawn_y;
     p->z = p->spawn_z;
+    if (gs->world && !world_get_chunk(gs->world, cz_div_floor(cz_floori(p->x), CHUNK_W),
+                                      cz_div_floor(cz_floori(p->z), CHUNK_D))) {
+        world_update_streaming(gs->world, p->x, p->z, gs->settings.render_distance);
+    }
+    while (gs->world && p->y < CHUNK_H &&
+           world_aabb_collides(gs->world, player_make_aabb(p->x, p->y, p->z, PLAYER_HEIGHT_STAND))) {
+        p->y = floorf(p->y) + 1.0f;
+    }
     p->eye_height = PLAYER_EYE_STAND;
     gs->ui.screen = SCREEN_PLAYING;
 }
@@ -279,9 +244,13 @@ void player_update(GameState *gs, float dt) {
         p->sneaking = !p->sneaking;
     }
     bool sneak_held = in->down[ACT_L2] || p->sneaking;
+    if (!sneak_held && world_aabb_collides(w, player_make_aabb(p->x, p->y, p->z, PLAYER_HEIGHT_STAND))) {
+        sneak_held = true;
+    }
     float height = sneak_held ? PLAYER_HEIGHT_SNEAK : PLAYER_HEIGHT_STAND;
     float target_eye = sneak_held ? PLAYER_EYE_SNEAK : PLAYER_EYE_STAND;
     p->eye_height = cz_lerpf(p->eye_height, target_eye, cz_clampf(dt * 15.0f, 0.0f, 1.0f));
+    if (p->eye_height >= height) p->eye_height = height - 0.01f;
 
     /* Movement input */
     float fwd_in = -in->ly;
@@ -312,13 +281,6 @@ void player_update(GameState *gs, float dt) {
     p->in_water = player_touching_block(w, body_box, BLOCK_WATER);
     p->in_lava = player_touching_block(w, body_box, BLOCK_LAVA);
     bool on_ladder = player_touching_block(w, body_box, BLOCK_LADDER);
-
-    if (!was_in_water && p->in_water && p->vy < -3.0f) {
-        audio_play(SFX_SPLASH, gs->settings.sfx_volume);
-    }
-
-    BlockId eye_blk = world_get_block(w, cz_floori(p->x), cz_floori(p->y + p->eye_height), cz_floori(p->z));
-    p->head_underwater = (eye_blk == BLOCK_WATER);
 
     /* Horizontal velocity */
     float sin_y = sinf(p->yaw);
@@ -385,6 +347,7 @@ void player_update(GameState *gs, float dt) {
     float dx = p->vx * dt;
     float dy = p->vy * dt;
     float dz = p->vz * dt;
+    float start_x = p->x, start_z = p->z;
     bool hit_wall = false;
 
     /* Sneak edge guard on X */
@@ -398,12 +361,12 @@ void player_update(GameState *gs, float dt) {
     if (!world_aabb_collides(w, test_x)) {
         p->x += dx;
     } else if (p->on_ground && !sneak_held) {
-        /* Try half-block step-up (slabs/snow/beds) */
-        AABB step_x = player_make_aabb(p->x + dx, p->y + 0.55f, p->z, height);
-        AABB head_chk = player_make_aabb(p->x, p->y + 0.55f, p->z, height);
+        /* Try a half-block step onto a slab or bed. */
+        AABB step_x = player_make_aabb(p->x + dx, p->y + 0.5f, p->z, height);
+        AABB head_chk = player_make_aabb(p->x, p->y + 0.5f, p->z, height);
         if (!world_aabb_collides(w, head_chk) && !world_aabb_collides(w, step_x)) {
             p->x += dx;
-            p->y += 0.55f;
+            p->y += 0.5f;
         } else {
             p->vx = 0.0f;
             hit_wall = true;
@@ -424,11 +387,11 @@ void player_update(GameState *gs, float dt) {
     if (!world_aabb_collides(w, test_z)) {
         p->z += dz;
     } else if (p->on_ground && !sneak_held) {
-        AABB step_z = player_make_aabb(p->x, p->y + 0.55f, p->z + dz, height);
-        AABB head_chk = player_make_aabb(p->x, p->y + 0.55f, p->z, height);
+        AABB step_z = player_make_aabb(p->x, p->y + 0.5f, p->z + dz, height);
+        AABB head_chk = player_make_aabb(p->x, p->y + 0.5f, p->z, height);
         if (!world_aabb_collides(w, head_chk) && !world_aabb_collides(w, step_z)) {
             p->z += dz;
-            p->y += 0.55f;
+            p->y += 0.5f;
         } else {
             p->vz = 0.0f;
             hit_wall = true;
@@ -442,31 +405,35 @@ void player_update(GameState *gs, float dt) {
         p->sprinting = false;
     }
 
-    /* Y axis */
-    bool was_on_ground = p->on_ground;
-    AABB test_y = player_make_aabb(p->x, p->y + dy, p->z, height);
-    if (!world_aabb_collides(w, test_y)) {
-        p->y += dy;
-        p->on_ground = false;
-        if (!p->flying && !p->in_water && !p->in_lava && !on_ladder && dy < 0.0f) {
-            p->fall_distance += -dy;
-        }
-    } else {
-        if (dy < 0.0f) {
-            /* Landed */
-            p->on_ground = true;
-            if (!was_on_ground && p->fall_distance > 3.0f && gs->mode == GAMEMODE_SURVIVAL) {
-                float fall_dmg = floorf(p->fall_distance - 3.0f);
-                if (fall_dmg > 0.0f) {
-                    player_damage(gs, fall_dmg, 0.0f, 0.0f, 0.0f);
-                }
-            }
-            p->fall_distance = 0.0f;
-        }
-        p->vy = 0.0f;
+    float old_y = p->y;
+    float impact_speed = p->vy;
+    bool landed = body_sweep(w, player_make_aabb(p->x, p->y, p->z, height), dy, &p->y);
+    p->on_ground = landed && dy < 0.0f;
+    if (landed) p->vy = 0.0f;
+
+    /* Sample contact at the destination before applying impact damage. */
+    body_box = player_make_aabb(p->x, p->y, p->z, height);
+    p->in_water = player_touching_block(w, body_box, BLOCK_WATER);
+    p->in_lava = player_touching_block(w, body_box, BLOCK_LAVA);
+    p->head_underwater = world_get_block(w, cz_floori(p->x), cz_floori(p->y + p->eye_height), cz_floori(p->z)) == BLOCK_WATER;
+    if (!was_in_water && p->in_water && impact_speed < -3.0f) {
+        audio_play(SFX_SPLASH, gs->settings.sfx_volume);
+    }
+    if (p->in_water || p->in_lava || p->flying || on_ladder || player_touching_block(w, body_box, BLOCK_LADDER)) {
+        p->fall_distance = 0.0f;
+    } else if (p->y < old_y) {
+        p->fall_distance += old_y - p->y;
+    }
+    if (p->on_ground) {
+        float damage = floorf(p->fall_distance + 0.0001f) - 3.0f;
+        p->fall_distance = 0.0f;
+        if (damage > 0.0f) apply_damage(gs, damage, 0, 0, 0, false);
+        if (p->dead) return;
     }
 
     /* Step sound & exhaustion */
+    dx = p->x - start_x;
+    dz = p->z - start_z;
     float horiz_dist = sqrtf(dx * dx + dz * dz);
     if (p->on_ground && horiz_dist > 0.001f) {
         p->step_dist += horiz_dist;
@@ -483,6 +450,10 @@ void player_update(GameState *gs, float dt) {
 
     /* Survival stats: hunger, regen, drowning, fire, cactus */
     if (gs->mode == GAMEMODE_SURVIVAL && !p->dead) {
+        if (gs->difficulty == DIFF_PEACEFUL) {
+            p->exhaustion = 0.0f;
+            p->hunger = 20.0f;
+        }
         while (p->exhaustion >= 4.0f) {
             p->exhaustion -= 4.0f;
             if (p->saturation > 0.0f) {
@@ -506,7 +477,7 @@ void player_update(GameState *gs, float dt) {
                 p->regen_timer = 0.0f;
                 float min_hp = (gs->difficulty == DIFF_HARD) ? 0.0f : 1.0f;
                 if (p->health > min_hp) {
-                    player_damage(gs, 1.0f, 0.0f, 0.0f, 0.0f);
+                    apply_damage(gs, fminf(1.0f, p->health - min_hp), 0, 0, 0, false);
                 }
             }
         } else {
@@ -519,7 +490,7 @@ void player_update(GameState *gs, float dt) {
             if (p->air <= 0.0f) {
                 p->air = 0.0f;
                 if (p->invuln_timer <= 0.0f) {
-                    player_damage(gs, 2.0f, 0.0f, 0.0f, 0.0f);
+                    apply_damage(gs, 2.0f, 0, 0, 0, false);
                     p->invuln_timer = 1.0f;
                 }
             }
@@ -542,7 +513,7 @@ void player_update(GameState *gs, float dt) {
         }
 
         AABB cactus_probe = {
-            p->x - PLAYER_HALF_W - 0.05f, p->y, p->z - PLAYER_HALF_W - 0.05f,
+            p->x - PLAYER_HALF_W - 0.05f, p->y - 0.01f, p->z - PLAYER_HALF_W - 0.05f,
             p->x + PLAYER_HALF_W + 0.05f, p->y + height, p->z + PLAYER_HALF_W + 0.05f
         };
         if (player_touching_block(w, cactus_probe, BLOCK_CACTUS)) {

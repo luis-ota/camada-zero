@@ -1,14 +1,14 @@
 #include "core/mobs_api.h"
-#include "core/game.h"
+#include "mobs/collision.h"
 #include <math.h>
 
 /* Internal combat helper implemented in combat.c */
 void combat_explode(GameState *gs, float x, float y, float z, float radius, float max_damage);
 
 static float ai_rand_f01(const Mob *m, const GameState *gs) {
-    uint32_t h = (uint32_t)(m->x * 73856093.0f) ^
-                 (uint32_t)(m->z * 19349663.0f) ^
-                 (uint32_t)(gs->total_time * 1000.0f);
+    uint32_t h = (uint32_t)cz_floori(m->x) * 73856093u ^
+                 (uint32_t)cz_floori(m->z) * 19349663u ^
+                 gs->world->tick_count;
     h ^= h >> 16;
     h *= 0x45D9F3Bu;
     h ^= h >> 16;
@@ -27,23 +27,7 @@ static float lerp_angle(float cur, float target, float t) {
 }
 
 static bool mob_aabb_collides(const World *w, float x, float y, float z, float hw, float h) {
-    int32_t min_x = cz_floori(x - hw);
-    int32_t max_x = cz_floori(x + hw);
-    int32_t min_y = cz_floori(y);
-    int32_t max_y = cz_floori(y + h - 0.01f);
-    int32_t min_z = cz_floori(z - hw);
-    int32_t max_z = cz_floori(z + hw);
-
-    for (int32_t by = min_y; by <= max_y; by++) {
-        for (int32_t bz = min_z; bz <= max_z; bz++) {
-            for (int32_t bx = min_x; bx <= max_x; bx++) {
-                if (block_is_solid(world_get_block(w, bx, by, bz))) {
-                    return true;
-                }
-            }
-        }
-    }
-    return false;
+    return world_aabb_collides(w, (AABB){x - hw, y, z - hw, x + hw, y + h, z + hw});
 }
 
 static float mob_yaw_from_dir(float dx, float dz) {
@@ -75,19 +59,7 @@ static bool mob_ahead_is_hazard(const World *w, float x, float y, float z, float
 
 static bool mob_has_line_of_sight(const World *w, Vec3 from, Vec3 to) {
     Vec3 d = vec3_sub(to, from);
-    float dist = vec3_len(d);
-    if (dist < 0.05f) return true;
-    int steps = (int)(dist * 2.0f);
-    if (steps > 32) steps = 32;
-    Vec3 step = vec3_scale(d, 1.0f / (float)steps);
-    Vec3 p = from;
-    for (int i = 1; i < steps; i++) {
-        p = vec3_add(p, step);
-        if (block_is_opaque(world_get_block(w, cz_floori(p.x), cz_floori(p.y), cz_floori(p.z)))) {
-            return false;
-        }
-    }
-    return true;
+    return !raycast_solid(w, from, d, vec3_len(d)).hit;
 }
 
 static void mob_apply_physics(GameState *gs, Mob *m, int mob_idx, float dt) {
@@ -111,29 +83,19 @@ static void mob_apply_physics(GameState *gs, Mob *m, int mob_idx, float dt) {
     if (m->in_water) {
         m->vy += 18.0f * dt;
         if (m->vy > 4.0f) m->vy = 4.0f;
-        m->vx *= 0.88f;
-        m->vz *= 0.88f;
+        float drag = powf(0.88f, dt * 60.0f);
+        m->vx *= drag;
+        m->vz *= drag;
     } else {
         m->vy -= 24.0f * dt;
         if (m->vy < -32.0f) m->vy = -32.0f;
     }
 
     /* Vertical collision */
-    float ny = m->y + m->vy * dt;
-    if (mob_aabb_collides(w, m->x, ny, m->z, hw, m->height)) {
-        if (m->vy < 0.0f) {
-            m->on_ground = true;
-            int32_t floor_by = cz_floori(ny);
-            m->y = (float)(floor_by + 1);
-            if (mob_aabb_collides(w, m->x, m->y, m->z, hw, m->height)) {
-                m->y = (float)cz_floori(m->y);
-            }
-        }
-        m->vy = 0.0f;
-    } else {
-        m->y = ny;
-        m->on_ground = false;
-    }
+    AABB body = {m->x - hw, m->y, m->z - hw, m->x + hw, m->y + m->height, m->z + hw};
+    bool hit = body_sweep(w, body, m->vy * dt, &m->y);
+    m->on_ground = hit && m->vy < 0.0f;
+    if (hit) m->vy = 0.0f;
 
     /* Horizontal X with 1-block auto-jump */
     float nx = m->x + m->vx * dt;
@@ -163,8 +125,9 @@ static void mob_apply_physics(GameState *gs, Mob *m, int mob_idx, float dt) {
 
     /* Ground friction */
     if (m->on_ground) {
-        m->vx *= 0.78f;
-        m->vz *= 0.78f;
+        float drag = powf(0.78f, dt * 60.0f);
+        m->vx *= drag;
+        m->vz *= drag;
     }
 }
 
@@ -186,6 +149,12 @@ static void mob_tick_sunlight_burn(GameState *gs, Mob *m, int mob_idx, float dt)
 }
 
 static void mob_wander_ai(GameState *gs, Mob *m, float speed, float dt) {
+    if (m->ai_state != MOB_AI_IDLE && m->ai_state != MOB_AI_WANDER) {
+        m->ai_state = MOB_AI_IDLE;
+        m->ai_timer = 0.6f;
+        m->target_yaw = m->yaw;
+        m->vx = m->vz = 0.0f;
+    }
     m->ai_timer -= dt;
     if (m->ai_state == MOB_AI_IDLE) {
         if (m->ai_timer <= 0.0f) {
@@ -227,13 +196,30 @@ void mob_ai_tick(GameState *gs, Mob *m, int mob_idx, float dt) {
     float dz = p->z - m->z;
     float horiz_dist = sqrtf(dx * dx + dz * dz);
     float dist = sqrtf(dx * dx + dy * dy + dz * dz);
-    bool can_target_player = (!p->dead && gs->mode == GAMEMODE_SURVIVAL);
+    Vec3 eyes = {m->x, m->y + m->height * 0.75f, m->z};
+    Vec3 torso = {p->x, p->y + p->eye_height * 0.5f, p->z};
+    bool can_target_player = m->hostile && !p->dead && gs->mode == GAMEMODE_SURVIVAL &&
+                             gs->difficulty != DIFF_PEACEFUL && dist <= 20.0f &&
+                             mob_has_line_of_sight(gs->world, eyes, torso);
+
+    /* Give knockback time to move the mob before steering takes over. */
+    if (m->hurt_timer > 0.25f && !m->on_ground) {
+        if (m->hostile && !can_target_player) {
+            m->ai_state = MOB_AI_IDLE;
+            m->fuse_timer = 0.0f;
+        }
+        mob_apply_physics(gs, m, mob_idx, dt);
+        return;
+    }
 
     if (!m->hostile) {
         /* Passive mobs: IDLE, WANDER, FLEE */
         if (m->ai_state == MOB_AI_FLEE) {
             m->ai_timer -= dt;
-            float flee_yaw = mob_yaw_from_dir(-dx, -dz);
+            float flee_yaw = mob_has_line_of_sight(gs->world, eyes, torso)
+                                 ? mob_yaw_from_dir(-dx, -dz) : m->target_yaw;
+            if (mob_ahead_is_hazard(gs->world, m->x, m->y, m->z, flee_yaw))
+                flee_yaw = wrap_angle(flee_yaw + (float)M_PI * 0.5f);
             m->target_yaw = flee_yaw;
             m->yaw = lerp_angle(m->yaw, m->target_yaw, dt * 16.0f);
             m->vx = mob_fwd_x(flee_yaw) * 3.8f;
@@ -263,9 +249,9 @@ void mob_ai_tick(GameState *gs, Mob *m, int mob_idx, float dt) {
             } else {
                 m->fuse_timer += dt;
                 if (m->fuse_timer >= 1.5f) {
-                    combat_explode(gs, m->x, m->y + 0.5f, m->z, 3.2f, 22.0f);
                     m->active = false;
                     m->health = 0.0f;
+                    combat_explode(gs, m->x, m->y + 0.5f, m->z, 3.2f, 22.0f);
                     return;
                 }
             }
@@ -279,7 +265,7 @@ void mob_ai_tick(GameState *gs, Mob *m, int mob_idx, float dt) {
             if (dist <= 3.0f) {
                 m->ai_state = MOB_AI_FUSE;
                 m->fuse_timer = 0.0f;
-                audio_play(SFX_CREEPER_HISS, 0.9f);
+                audio_play(SFX_CREEPER_HISS, gs->settings.sfx_volume * 0.9f);
             }
         } else {
             m->fuse_timer = 0.0f;
@@ -346,7 +332,9 @@ void mob_ai_tick(GameState *gs, Mob *m, int mob_idx, float dt) {
                 m->vz = mob_fwd_z(m->target_yaw) * 6.2f;
                 m->vy = 6.2f;
                 m->on_ground = false;
-                m->attack_cooldown = 1.2f;
+                m->attack_cooldown = 0.15f;
+            } else if (m->ai_state == MOB_AI_ATTACK && !m->on_ground) {
+                /* Maintain the leap until landing or contact. */
             } else {
                 m->ai_state = MOB_AI_CHASE;
                 m->vx = mob_fwd_x(m->target_yaw) * 3.8f;
@@ -357,6 +345,7 @@ void mob_ai_tick(GameState *gs, Mob *m, int mob_idx, float dt) {
                 float dmg = (gs->difficulty == DIFF_HARD) ? 3.0f : 2.0f;
                 float kb_len = (horiz_dist > 0.01f) ? horiz_dist : 1.0f;
                 player_damage(gs, dmg, (dx / kb_len) * 5.0f, 3.5f, (dz / kb_len) * 5.0f);
+                m->ai_state = MOB_AI_CHASE;
                 m->attack_cooldown = 1.0f;
             }
         } else {

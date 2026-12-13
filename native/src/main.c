@@ -7,162 +7,48 @@
 #include "core/game.h"
 #include "core/platform_api.h"
 
-typedef struct {
-    float x, y, z;
-    float yaw, pitch;
-    float health, hunger, saturation;
-    int xp_level, total_xp;
-    float xp_progress;
-    float spawn_x, spawn_y, spawn_z;
-    GameMode mode;
-    Difficulty difficulty;
-    Inventory inv;
-} SavedPlayerBlob;
+static void load_settings(GameState *gs) {
+    char path[300];
+    snprintf(path, sizeof(path), "%s/settings.cfg", gs->save_dir);
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    int look, invert, distance, scale, ao, hud, fps, volume;
+    int n = fscanf(f, "CZ1 %4d %2d %2d %4d %2d %2d %2d %4d",
+                   &look, &invert, &distance, &scale, &ao, &hud, &fps, &volume);
+    fclose(f);
+    if (n != 8 || look < 6 || look > 50 || distance < 2 || distance > MAX_RENDER_RADIUS ||
+        (scale != 50 && scale != 75 && scale != 100) || (unsigned)volume > 100 ||
+        (unsigned)(invert | ao | hud | fps) > 1) return;
+    gs->settings = (GameSettings){look / 10.f, invert, distance, scale / 100.f,
+                                  ao, hud, fps, volume / 100.f};
+}
 
-static void ensure_dir(const char *path) {
-    mkdir(path, 0755);
+static void save_settings(const GameState *gs) {
+    char path[300], tmp[320];
+    snprintf(path, sizeof(path), "%s/settings.cfg", gs->save_dir);
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    FILE *f = fopen(tmp, "w");
+    if (!f) return;
+    const GameSettings *s = &gs->settings;
+    int n = fprintf(f, "CZ1 %d %d %d %d %d %d %d %d\n", (int)(s->look_sensitivity * 10 + .5f),
+                    s->invert_y, s->render_distance, (int)(s->res_scale * 100 + .5f),
+                    s->ao_enabled, s->show_hud, s->show_fps, (int)(s->sfx_volume * 100 + .5f));
+    if (fclose(f) || n < 0 || rename(tmp, path)) remove(tmp);
 }
 
 static void init_default_settings(GameSettings *s) {
     s->look_sensitivity = 2.2f;
     s->invert_y = false;
     s->render_distance = 4;
+#ifdef CZ_PLATFORM_R36S
+    s->res_scale = 0.75f;
+#else
     s->res_scale = 1.0f;
+#endif
     s->ao_enabled = true;
     s->show_hud = true;
     s->show_fps = true;
     s->sfx_volume = 0.8f;
-}
-
-void game_start_new_world(GameState *gs, uint32_t seed, GameMode mode, Difficulty diff) {
-    if (gs->world) {
-        for (int i = 0; i < WORLD_MAX_CHUNKS; i++) {
-            if (gs->world->chunks[i]) {
-                renderer_free_chunk_data(gs->renderer, gs->world->chunks[i]);
-            }
-        }
-        world_destroy(gs->world);
-        gs->world = NULL;
-    }
-
-    gs->mode = mode;
-    gs->difficulty = diff;
-    gs->world = world_create(seed, gs->save_dir);
-
-    float sx = 8.0f, sy = 70.0f, sz = 8.0f;
-    worldgen_find_spawn(gs->world, &sx, &sy, &sz);
-
-    /* Generate initial 3x3 spawn area synchronously around chosen clearing */
-    world_update_streaming(gs->world, sx, sz, gs->settings.render_distance);
-
-    player_init(&gs->player, sx, sy, sz, mode);
-    mobs_init(gs);
-    memset(gs->projectiles, 0, sizeof(gs->projectiles));
-    memset(gs->dropped_items, 0, sizeof(gs->dropped_items));
-    memset(gs->primed_tnt, 0, sizeof(gs->primed_tnt));
-    particles_init(gs->particles);
-
-    gs->ui.screen = SCREEN_PLAYING;
-    gs->autosave_timer = 0.0f;
-    ui_show_toast(&gs->ui, "New world created", 2.5f);
-}
-
-bool game_load_existing_world(GameState *gs) {
-    uint32_t seed = 0, day = 0;
-    float tod = 0.15f;
-    SavedPlayerBlob blob;
-    memset(&blob, 0, sizeof(blob));
-
-    if (!world_load_meta(gs->save_dir, &seed, &tod, &day, &blob, sizeof(blob))) {
-        return false;
-    }
-
-    if (gs->world) {
-        for (int i = 0; i < WORLD_MAX_CHUNKS; i++) {
-            if (gs->world->chunks[i]) {
-                renderer_free_chunk_data(gs->renderer, gs->world->chunks[i]);
-            }
-        }
-        world_destroy(gs->world);
-        gs->world = NULL;
-    }
-
-    gs->mode = blob.mode;
-    gs->difficulty = blob.difficulty;
-    gs->world = world_create(seed, gs->save_dir);
-    gs->world->time_of_day = tod;
-    gs->world->day_count = day;
-
-    world_update_streaming(gs->world, blob.x, blob.z, gs->settings.render_distance);
-
-    player_init(&gs->player, blob.x, blob.y, blob.z, blob.mode);
-    gs->player.yaw = blob.yaw;
-    gs->player.pitch = blob.pitch;
-    gs->player.health = blob.health > 0.0f ? blob.health : 20.0f;
-    gs->player.hunger = blob.hunger;
-    gs->player.saturation = blob.saturation;
-    gs->player.xp_level = blob.xp_level;
-    gs->player.total_xp = blob.total_xp;
-    gs->player.xp_progress = blob.xp_progress;
-    gs->player.spawn_x = blob.spawn_x;
-    gs->player.spawn_y = blob.spawn_y;
-    gs->player.spawn_z = blob.spawn_z;
-    gs->player.inv = blob.inv;
-
-    mobs_init(gs);
-    memset(gs->projectiles, 0, sizeof(gs->projectiles));
-    memset(gs->dropped_items, 0, sizeof(gs->dropped_items));
-    memset(gs->primed_tnt, 0, sizeof(gs->primed_tnt));
-    particles_init(gs->particles);
-
-    gs->ui.screen = SCREEN_PLAYING;
-    gs->autosave_timer = 0.0f;
-    ui_show_toast(&gs->ui, "World loaded", 2.0f);
-    return true;
-}
-
-void game_save_world(GameState *gs) {
-    if (!gs->world) return;
-    SavedPlayerBlob blob;
-    memset(&blob, 0, sizeof(blob));
-    blob.x = gs->player.x;
-    blob.y = gs->player.y;
-    blob.z = gs->player.z;
-    blob.yaw = gs->player.yaw;
-    blob.pitch = gs->player.pitch;
-    blob.health = gs->player.health;
-    blob.hunger = gs->player.hunger;
-    blob.saturation = gs->player.saturation;
-    blob.xp_level = gs->player.xp_level;
-    blob.total_xp = gs->player.total_xp;
-    blob.xp_progress = gs->player.xp_progress;
-    blob.spawn_x = gs->player.spawn_x;
-    blob.spawn_y = gs->player.spawn_y;
-    blob.spawn_z = gs->player.spawn_z;
-    blob.mode = gs->mode;
-    blob.difficulty = gs->difficulty;
-    blob.inv = gs->player.inv;
-
-    if (world_save_all(gs->world, &blob, sizeof(blob))) {
-        ui_show_toast(&gs->ui, "World saved", 1.8f);
-    }
-}
-
-void game_return_to_title(GameState *gs, bool save_first) {
-    if (save_first && gs->world) {
-        game_save_world(gs);
-    }
-    if (gs->world) {
-        for (int i = 0; i < WORLD_MAX_CHUNKS; i++) {
-            if (gs->world->chunks[i]) {
-                renderer_free_chunk_data(gs->renderer, gs->world->chunks[i]);
-            }
-        }
-        world_destroy(gs->world);
-        gs->world = NULL;
-    }
-    gs->ui.screen = SCREEN_TITLE;
-    gs->ui.cursor = 0;
 }
 
 int main(int argc, char **argv) {
@@ -200,7 +86,9 @@ int main(int argc, char **argv) {
             snprintf(gs->save_dir, sizeof(gs->save_dir), "./save");
         }
     }
-    ensure_dir(gs->save_dir);
+    mkdir(gs->save_dir, 0755);
+    load_settings(gs);
+    GameSettings initial_settings = gs->settings;
 
     /* Initialize core registries and subsystems */
     blocks_init();
@@ -217,15 +105,18 @@ int main(int argc, char **argv) {
     }
     renderer_set_render_distance(gs->renderer, gs->settings.render_distance);
     renderer_set_ao(gs->renderer, gs->settings.ao_enabled);
+    renderer_set_resolution_scale(gs->renderer, gs->settings.res_scale);
 
     autodemo_init(gs, argc, argv);
+    const bool demo = gs->autodemo_active;
 
     double last_time = platform_time_sec();
     float fluid_accum = 0.0f;
 
     while (gs->running) {
         double now = platform_time_sec();
-        float dt = (float)(now - last_time);
+        float elapsed = (float)(now - last_time);
+        float dt = elapsed;
         last_time = now;
         if (dt > 0.05f) dt = 0.05f;
         if (dt < 0.0001f) dt = 0.0001f;
@@ -233,7 +124,7 @@ int main(int argc, char **argv) {
         gs->total_time += dt;
 
         /* FPS telemetry */
-        gs->fps_accum += dt;
+        gs->fps_accum += elapsed;
         gs->fps_frames++;
         if (gs->fps_accum >= 0.5f) {
             gs->fps = (float)gs->fps_frames / gs->fps_accum;
@@ -245,25 +136,32 @@ int main(int argc, char **argv) {
         bool quit_requested = false;
         input_poll(&gs->input, &quit_requested);
         if (quit_requested) {
-            gs->running = false;
+            break;
         }
 
         /* Global R36S hardware exit combo: SELECT + START */
-        if (gs->input.down[ACT_SELECT] && gs->input.pressed[ACT_START]) {
-            if (gs->world) game_save_world(gs);
-            gs->running = false;
+        if ((gs->input.down[ACT_SELECT] && gs->input.pressed[ACT_START]) ||
+            (gs->input.down[ACT_START] && gs->input.pressed[ACT_SELECT])) {
+            if (!demo && gs->world) {
+                game_return_to_title(gs, true);
+                if (gs->world) continue;
+            }
             break;
         }
 
         if (gs->autodemo_active) {
-            autodemo_update(gs, dt);
+            autodemo_update(gs, elapsed);
+            if (!gs->running) break;
         }
 
         /* UI & menu navigation */
+        ScreenState before = gs->ui.screen;
         ui_update(gs, dt);
+        if (!gs->world) fluid_accum = 0;
+        if (gs->world && gs->ui.screen == SCREEN_FURNACE) furnaces_update(gs, dt);
 
         /* Active simulation when playing */
-        if (gs->world && gs->ui.screen == SCREEN_PLAYING) {
+        if (gs->world && before == SCREEN_PLAYING && gs->ui.screen == SCREEN_PLAYING) {
             /* Day/night cycle: 10 minutes per full day (600 seconds) */
             gs->world->time_of_day += dt / 600.0f;
             if (gs->world->time_of_day >= 1.0f) {
@@ -274,7 +172,7 @@ int main(int argc, char **argv) {
 
             world_update_streaming(gs->world, gs->player.x, gs->player.z, gs->settings.render_distance);
             player_update(gs, dt);
-            gameplay_update_interaction(gs, dt);
+            if (!gs->player.dead) gameplay_update_interaction(gs, dt);
             dropped_items_update(gs, dt);
             dynamics_update(gs, dt);
             mobs_update(gs, dt);
@@ -302,7 +200,7 @@ int main(int argc, char **argv) {
             renderer_render_world(gs->renderer, gs);
         }
         renderer_begin_2d(gs->renderer);
-        if (gs->world && gs->ui.screen == SCREEN_PLAYING && gs->settings.show_hud) {
+        if (gs->world && gs->ui.screen == SCREEN_PLAYING) {
             hud_render(gs);
         }
         menus_render(gs);
@@ -313,20 +211,15 @@ int main(int argc, char **argv) {
     }
 
     /* Clean shutdown */
-    if (gs->world) {
-        game_save_world(gs);
-        for (int i = 0; i < WORLD_MAX_CHUNKS; i++) {
-            if (gs->world->chunks[i]) {
-                renderer_free_chunk_data(gs->renderer, gs->world->chunks[i]);
-            }
-        }
-        world_destroy(gs->world);
-    }
+    if (!demo && memcmp(&initial_settings, &gs->settings, sizeof(initial_settings))) save_settings(gs);
+    bool failed = !demo && gs->world && !game_save_world(gs);
+    if (failed) fprintf(stderr, "Could not save world on exit\n");
+    game_return_to_title(gs, false);
     renderer_destroy(gs->renderer);
     input_shutdown();
     audio_shutdown();
     free(gs);
 
     platform_shutdown();
-    return 0;
+    return failed ? 1 : 0;
 }

@@ -9,19 +9,6 @@
 #include <string.h>
 #include <time.h>
 
-/* Minimal link stubs for raycast.c's gameplay_update_interaction */
-void particles_spawn_block_break(void *p, float x, float y, float z, BlockId id, int n) { (void)p;(void)x;(void)y;(void)z;(void)id;(void)n; }
-void particles_spawn_burst(void *p, float x, float y, float z, uint8_t r, uint8_t g, uint8_t b, int n) { (void)p;(void)x;(void)y;(void)z;(void)r;(void)g;(void)b;(void)n; }
-void audio_play(int id) { (void)id; }
-void inventory_damage_held_tool(Inventory *inv) { (void)inv; }
-void dropped_items_spawn(struct GameState *gs, float x, float y, float z, ItemStack s) { (void)gs;(void)x;(void)y;(void)z;(void)s; }
-ItemStack *inventory_get_held(Inventory *inv) { (void)inv; return NULL; }
-int inventory_count_item(const Inventory *inv, ItemId id) { (void)inv;(void)id; return 0; }
-bool inventory_remove_item(Inventory *inv, ItemId id, uint8_t c) { (void)inv;(void)id;(void)c; return false; }
-void combat_fire_arrow(struct GameState *gs, float x, float y, float z, float vx, float vy, float vz, bool p) { (void)gs;(void)x;(void)y;(void)z;(void)vx;(void)vy;(void)vz;(void)p; }
-bool dynamics_try_interact_block(struct GameState *gs, int32_t x, int32_t y, int32_t z) { (void)gs;(void)x;(void)y;(void)z; return false; }
-void combat_player_melee_attack(struct GameState *gs) { (void)gs; }
-
 static double now_ms(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -87,7 +74,7 @@ int main(void) {
     }
     uint8_t dummy_player[128] = {0};
     t0 = now_ms();
-    world_save_all(w, dummy_player, sizeof(dummy_player));
+    if (!world_save_all(w, dummy_player, sizeof(dummy_player))) return 1;
     t1 = now_ms();
     double save_ms = t1 - t0;
 
