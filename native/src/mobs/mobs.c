@@ -31,7 +31,7 @@ void mobs_init(GameState *gs) {
     if (!gs) return;
     memset(gs->mobs, 0, sizeof(gs->mobs));
     memset(gs->projectiles, 0, sizeof(gs->projectiles));
-    memset(gs->dropped_items, 0, sizeof(gs->dropped_items));
+    /* Session travel restores the destination's dropped items before this call. */
     memset(gs->primed_tnt, 0, sizeof(gs->primed_tnt));
     s_mob_rng = (gs->world && gs->world->seed) ? (gs->world->seed ^ 0x517CC1B7u) : 0x9E3779B9u;
     s_spawn_timer = 0.5f;
@@ -39,7 +39,8 @@ void mobs_init(GameState *gs) {
 
 bool mob_is_hostile(MobType type) {
     return type == MOB_ZOMBIE || type == MOB_SKELETON ||
-           type == MOB_CREEPER || type == MOB_SPIDER;
+           type == MOB_CREEPER || type == MOB_SPIDER ||
+           type == MOB_SLAGBACK || type == MOB_CINDER_POD || type == MOB_SHARD_ORRERY;
 }
 
 const char *mob_get_name(MobType type) {
@@ -52,6 +53,9 @@ const char *mob_get_name(MobType type) {
         case MOB_SKELETON: return "Skeleton";
         case MOB_CREEPER:  return "Creeper";
         case MOB_SPIDER:   return "Spider";
+        case MOB_SLAGBACK: return "Slagback";
+        case MOB_CINDER_POD: return "Cinder Pod";
+        case MOB_SHARD_ORRERY: return "Shard Orrery";
         default:           return "Mob";
     }
 }
@@ -66,6 +70,9 @@ static void mob_get_stats(MobType type, float *out_w, float *out_h, float *out_h
         case MOB_SKELETON: *out_w = 0.60f; *out_h = 1.99f; *out_hp = 20.0f; break;
         case MOB_CREEPER:  *out_w = 0.60f; *out_h = 1.70f; *out_hp = 20.0f; break;
         case MOB_SPIDER:   *out_w = 1.40f; *out_h = 0.90f; *out_hp = 16.0f; break;
+        case MOB_SLAGBACK: *out_w = 0.96f; *out_h = 1.00f; *out_hp = 16.0f; break;
+        case MOB_CINDER_POD: *out_w = 0.80f; *out_h = 1.65f; *out_hp = 12.0f; break;
+        case MOB_SHARD_ORRERY: *out_w = 2.60f; *out_h = 3.0f; *out_hp = 96.0f; break;
         default:           *out_w = 0.60f; *out_h = 1.80f; *out_hp = 10.0f; break;
     }
 }
@@ -74,7 +81,11 @@ int mobs_spawn(GameState *gs, MobType type, float x, float y, float z) {
     if (!gs || type <= MOB_NONE || type >= MOB_TYPE_COUNT) return -1;
 
     bool hostile = mob_is_hostile(type);
-    if (hostile && gs->difficulty == DIFF_PEACEFUL) return -1;
+    if (type == MOB_SHARD_ORRERY) {
+        if (!gs->world || gs->world->dimension != DIM_END || gs->end_defeated) return -1;
+        for (int i = 0; i < MAX_MOBS; ++i)
+            if (gs->mobs[i].active && gs->mobs[i].type == type) return -1;
+    } else if (hostile && gs->difficulty == DIFF_PEACEFUL) return -1;
 
     int slot = -1;
     for (int i = 0; i < MAX_MOBS; i++) {
@@ -99,6 +110,10 @@ int mobs_spawn(GameState *gs, MobType type, float x, float y, float z) {
     m->health = m->max_health;
     m->ai_state = MOB_AI_IDLE;
     m->ai_timer = 1.0f + mob_rand_f01() * 2.5f;
+    if (type == MOB_SHARD_ORRERY) {
+        m->attack_cooldown = 2.5f;
+        if (gs->guardian_health > 0) m->health = gs->guardian_health;
+    }
     return slot;
 }
 
@@ -133,20 +148,34 @@ static void mobs_try_natural_spawn(GameState *gs, int passive_count, int hostile
     World *w = gs->world;
     if (!w) return;
 
+    bool nether = w->dimension == DIM_NETHER;
     const int max_passive = 16;
-    const int max_hostile = 24;
-    bool want_passive = (passive_count < max_passive) && is_daytime(w);
+    const int max_hostile = nether ? 7 : 24;
+    bool want_passive = !nether && (passive_count < max_passive) && is_daytime(w);
     bool want_hostile = (hostile_count < max_hostile) && (gs->difficulty != DIFF_PEACEFUL);
     if (!want_passive && !want_hostile) return;
 
     float angle = mob_rand_f01() * (float)(2.0 * M_PI);
-    float dist = 14.0f + mob_rand_f01() * 28.0f; /* 14..42 blocks from player */
+    float dist = nether ? 10.0f + mob_rand_f01() * 9.0f : 14.0f + mob_rand_f01() * 28.0f;
     int32_t sx = cz_floori(gs->player.x + cosf(angle) * dist);
     int32_t sz = cz_floori(gs->player.z + sinf(angle) * dist);
 
     int32_t cx = cz_div_floor(sx, CHUNK_W);
     int32_t cz = cz_div_floor(sz, CHUNK_D);
     if (!world_get_chunk(w, cx, cz)) return;
+
+    if (nether) {
+        /* Probe near the player's floor, not the top of the cavern roof. */
+        int py = cz_floori(gs->player.y);
+        for (int i = 0; i <= 16; ++i) {
+            int sy = py + ((i & 1) ? -(i + 1) / 2 : i / 2);
+            if (!mob_space_clear(w, sx, sy, sz, 2)) continue;
+            MobType type = mob_rand_range(0, 2) ? MOB_SLAGBACK : MOB_CINDER_POD;
+            mobs_spawn(gs, type, sx + 0.5f, sy + 0.02f, sz + 0.5f);
+            break;
+        }
+        return;
+    }
 
     /* Try passive spawn on sunlit grass */
     if (want_passive && (mob_rand_u32() & 1u) == 0u) {
@@ -199,13 +228,27 @@ void mobs_update(GameState *gs, float dt) {
 
     int passive_count = 0;
     int hostile_count = 0;
+    bool in_end = gs->world->dimension == DIM_END;
+    bool boss_alive = false;
     const float despawn_dist_sq = 56.0f * 56.0f;
 
     for (int i = 0; i < MAX_MOBS; i++) {
         Mob *m = &gs->mobs[i];
         if (!m->active) continue;
 
-        if (m->hostile && gs->difficulty == DIFF_PEACEFUL) {
+        if (m->type == MOB_SHARD_ORRERY) {
+            if (!in_end || gs->end_defeated || boss_alive) {
+                m->active = false;
+                continue;
+            }
+            boss_alive = true;
+            mob_ai_tick(gs, m, i, dt);
+            continue;
+        }
+
+        bool nether_mob = m->type == MOB_SLAGBACK || m->type == MOB_CINDER_POD;
+        if (in_end || nether_mob != (gs->world->dimension == DIM_NETHER) ||
+            (m->hostile && gs->difficulty == DIFF_PEACEFUL)) {
             m->active = false;
             continue;
         }
@@ -228,9 +271,20 @@ void mobs_update(GameState *gs, float dt) {
         }
     }
 
+    if (in_end) {
+        if (!boss_alive && !gs->end_defeated && !gs->player.dead) {
+            /* In front of the arrival pad, clear of the return gate. */
+            float x = 14.5f, y = 71.1f, z = -3.5f;
+            while (y < CHUNK_H - 4 && world_aabb_collides(gs->world,
+                   (AABB){x - 1.3f, y, z - 1.3f, x + 1.3f, y + 3.0f, z + 1.3f})) y += 1.0f;
+            if (mobs_spawn(gs, MOB_SHARD_ORRERY, x, y, z) >= 0)
+                ui_show_toast(&gs->ui, "The End - Defeat the Shard Orrery", 2.5f);
+        }
+        return;
+    }
     s_spawn_timer -= dt;
     if (s_spawn_timer <= 0.0f) {
-        s_spawn_timer = 0.8f;
+        s_spawn_timer = gs->world->dimension == DIM_NETHER ? 2.8f : 0.8f;
         mobs_try_natural_spawn(gs, passive_count, hostile_count);
     }
 }

@@ -1120,6 +1120,103 @@ static void prop_session_resume(void) {
     PROP_ASSERT(system(cmd) == 0, "Clean up disposable world");
 }
 
+static const CraftingRecipe *gate_recipe(BlockId gate) {
+    for (int i = 0; i < crafting_get_recipe_count(); i++) {
+        const CraftingRecipe *recipe = crafting_get_recipe(i);
+        if (recipe->output_item == (ItemId)gate) return recipe;
+    }
+    return NULL;
+}
+
+static void prop_dimensions(void) {
+    GameState gs = {0};
+    strcpy(gs.save_dir, "/tmp/cz-realms-XXXXXX");
+    PROP_ASSERT(mkdtemp(gs.save_dir), "Isolate dimensional saves");
+    gs.settings.render_distance = 2;
+    game_start_new_world(&gs, 421337, GAMEMODE_SURVIVAL, DIFF_NORMAL);
+    Inventory *inv = &gs.player.inv;
+    *inv = (Inventory){0};
+    inventory_add_item(inv, (ItemId)BLOCK_COBBLESTONE, 6, 0);
+    inventory_add_item(inv, ITEM_REDSTONE, 3, 0);
+    inventory_add_item(inv, ITEM_IRON_INGOT, 1, 0);
+    const CraftingRecipe *nether = gate_recipe(BLOCK_NETHER_GATE), *end = gate_recipe(BLOCK_END_GATE);
+    PROP_ASSERT(nether && end && crafting_execute(inv, nether, true) &&
+                !crafting_can_craft(inv, end, true), "End progression requires Nether materials");
+    world_update_streaming(gs.world, 8, 8, 2);
+    gs.player.x = gs.player.z = 8.5f;
+    gs.player.y = 111;
+    gs.player.pitch = -.35f;
+    world_set_block(gs.world, 8, 110, 8, BLOCK_STONE, 0);
+    world_set_block(gs.world, 8, 111, 5, BLOCK_NETHER_GATE, 0);
+    dropped_items_spawn(&gs, 8, 112, 8, (ItemStack){ITEM_APPLE, 2, 0});
+    gs.input.down[ACT_L1] = gs.input.pressed[ACT_L1] = true;
+    gameplay_update_interaction(&gs, .016f);
+    PROP_ASSERT(game_commit_travel(&gs) && gs.world->dimension == DIM_NETHER,
+                "L1 selects and activates Nether Gate");
+    PROP_ASSERT(!gs.dropped_items[0].active && world_get_block(gs.world, 8, 71, 5) == BLOCK_NETHER_GATE &&
+                world_get_block(gs.world, 8, 71, 8) == BLOCK_AIR, "Safe Nether arrival, no item leakage");
+    for (int z = 6; z <= 9; z++)
+        PROP_ASSERT(world_get_block(gs.world, 1, 70, z) == BLOCK_EMBER_ORE, "Accessible ember seam");
+    inventory_add_item(inv, (ItemId)BLOCK_EMBER_ORE, 4, 0);
+    inventory_add_item(inv, (ItemId)BLOCK_CINDERSTONE, 4, 0);
+    world_set_block(gs.world, 9, 71, 9, BLOCK_GLASS, 0);
+    game_return_to_title(&gs, true);
+    PROP_ASSERT(game_load_existing_world(&gs) && gs.world->dimension == DIM_NETHER &&
+                world_get_block(gs.world, 9, 71, 9) == BLOCK_GLASS, "Continue restores Nether terrain");
+    PROP_ASSERT(dynamics_try_interact_block(&gs, 8, 71, 5) && game_commit_travel(&gs) &&
+                gs.world->dimension == DIM_OVERWORLD && gs.player.y == 111 &&
+                gs.dropped_items[0].active && gs.dropped_items[0].stack.count == 2,
+                "Return restores original position and dropped items");
+    PROP_ASSERT(crafting_execute(inv, end, true), "Craft End Gate with recovered resources");
+    world_set_block(gs.world, 8, 111, 5, BLOCK_END_GATE, 0);
+    PROP_ASSERT(dynamics_try_interact_block(&gs, 8, 111, 5) && game_commit_travel(&gs) &&
+                gs.world->dimension == DIM_END && world_get_block(gs.world, 9, 71, 9) == BLOCK_AIR &&
+                world_get_block(gs.world, 8, 0, 8) == BLOCK_AIR, "End terrain isolated from Nether");
+    PROP_ASSERT(dynamics_try_interact_block(&gs, 8, 71, 5) && !gs.travel_pending,
+                "Survival exit is sealed before victory");
+    gs.player.y = .1f;
+    gs.player.vy = -10;
+    player_update(&gs, .05f);
+    PROP_ASSERT(gs.player.y < 0, "No invisible bedrock below the End islands");
+    gs.player.y = 71;
+    gs.player.vy = 0;
+    mobs_update(&gs, .016f);
+    int boss = -1;
+    for (int i = 0; i < MAX_MOBS; i++)
+        if (gs.mobs[i].active && gs.mobs[i].type == MOB_SHARD_ORRERY) boss = i;
+    PROP_ASSERT(boss >= 0 && mobs_spawn(&gs, MOB_SHARD_ORRERY, 7, 71, 7) < 0,
+                "End encounter creates exactly one guardian");
+    combat_damage_mob(&gs, boss, 50, 0, 0, 0);
+    PROP_ASSERT(!gs.end_defeated && gs.mobs[boss].health == 46, "Boss survives first phase");
+    PROP_ASSERT(game_save_world(&gs) && game_load_existing_world(&gs), "Continue during boss encounter");
+    mobs_update(&gs, .016f);
+    PROP_ASSERT(gs.mobs[boss].active && gs.mobs[boss].health == 46, "Boss health persists");
+    for (int i = 0; i < 30; i++) mobs_update(&gs, .016f);
+    combat_damage_mob(&gs, boss, 50, 0, 0, 0);
+    PROP_ASSERT(gs.end_defeated && inventory_count_item(inv, (ItemId)BLOCK_STAR_CORE) == 1,
+                "Defeat grants the Star Core");
+    game_return_to_title(&gs, true);
+    PROP_ASSERT(game_load_existing_world(&gs) && gs.end_defeated && gs.world->dimension == DIM_END &&
+                dynamics_try_interact_block(&gs, 8, 71, 5) && game_commit_travel(&gs) &&
+                gs.world->dimension == DIM_OVERWORLD, "End victory and exit survive Continue");
+    PROP_ASSERT(inventory_count_item(inv, (ItemId)BLOCK_STAR_CORE) == 1,
+                "Victory reward travels home exactly once");
+    world_set_block(gs.world, 8, 111, 5, BLOCK_NETHER_GATE, 0);
+    PROP_ASSERT(dynamics_try_interact_block(&gs, 8, 111, 5) && game_commit_travel(&gs),
+                "Can revisit Nether");
+    gs.player.invuln_timer = 0;
+    player_damage(&gs, 100, 0, 0, 0);
+    PROP_ASSERT(gs.player.dead, "Survival death in Nether");
+    gs.travel_pending = true;
+    gs.destination = DIM_OVERWORLD;
+    PROP_ASSERT(game_commit_travel(&gs) && !gs.player.dead && gs.world->dimension == DIM_OVERWORLD &&
+                gs.player.x == gs.player.spawn_x, "Dimensional death returns to the Overworld spawn");
+    game_return_to_title(&gs, false);
+    char cmd[300];
+    snprintf(cmd, sizeof(cmd), "rm -rf -- %s", gs.save_dir);
+    PROP_ASSERT(system(cmd) == 0, "Remove dimension fixture");
+}
+
 static void prop_falling_roof(void) {
     World *w = world_create(441, NULL);
     world_update_streaming(w, 8, 8, 1);
@@ -1232,6 +1329,8 @@ int main(void) {
     prop_falling_roof();
     printf("PASS prop_falling_roof\n");
     double elapsed = platform_get_time_sec() - t0;
-    printf("ALL 21 PROPERTY SUITES PASSED (%d assertions) in %.3fs\n", g_checks, elapsed);
+    prop_dimensions();
+    printf("PASS prop_dimensions (craft, L1, travel, saves, void, return)\n");
+    printf("ALL 22 PROPERTY SUITES PASSED (%d assertions) in %.3fs\n", g_checks, elapsed);
     return 0;
 }

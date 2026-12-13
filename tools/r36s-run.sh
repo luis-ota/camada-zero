@@ -36,7 +36,21 @@ cleanup() {
 }
 trap cleanup EXIT
 sudo touch /tmp/r36s-console.lock
+# An already running ArkOS slideshow only exits when it sees the menu
+# again. Let it release the display and music before starting the game.
+if pgrep -x image-viewer >/dev/null; then
+  sudo systemctl start emulationstation
+  for i in {1..30}; do
+    ps -C image-viewer -o stat= | grep -q '^[^Z]' || break
+    sleep 0.1
+  done
+fi
 sudo systemctl stop emulationstation
+for i in {1..30}; do
+  pcm=/proc/asound/card0/pcm0p/sub0/hw_params
+  [[ ! -r $pcm || $(<"$pcm") == closed ]] && break
+  sleep 0.1
+done
 cat >"$WRAPPER" <<'GBM_SCRIPT'
 EOF
 cat "$TOOLS_DIR/r36s-gbm.sh"

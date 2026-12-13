@@ -19,6 +19,7 @@ static bool g_hotbar_switched = false;
 static bool g_torch_placed = false;
 static bool explore;
 static bool storage;
+static bool realms;
 static int edited, verified, checkpoint;
 static IVec3 markers[30];
 static uint32_t installed, before_reload;
@@ -149,6 +150,56 @@ static bool file_exists(const char *path) {
     return access(path, F_OK) == 0;
 }
 
+/* Scripted smoke test using the player's melee targeting and cooldown.
+   Keep the test player invulnerable to isolate travel and encounter logic. */
+static bool realm_step(GameState *gs, float dt) {
+    gs->input = (InputState){0};
+    gs->player.invuln_timer = 2;
+    int phase = gs->autodemo_phase;
+    if (phase == 0 || phase == 3) {
+        int x = cz_floori(gs->player.x), z = cz_floori(gs->player.z) - 2;
+        int y = cz_floori(gs->player.y);
+        world_set_block(gs->world, x, y, z, phase ? BLOCK_END_GATE : BLOCK_NETHER_GATE, 0);
+        if (!dynamics_try_interact_block(gs, x, y, z) || !game_commit_travel(gs)) return false;
+    } else {
+        record_frame(&window, dt);
+        gs->player.yaw = (float)window.seconds * .65f;
+        if ((phase == 4 || phase == 5) && !gs->end_defeated) {
+            for (int i = 0; i < MAX_MOBS; i++) {
+                Mob *boss = &gs->mobs[i];
+                if (!boss->active || boss->type != MOB_SHARD_ORRERY) continue;
+                gs->player.yaw = atan2f(boss->x - gs->player.x, gs->player.z - boss->z);
+                if (phase == 5 || boss->health > boss->max_health * .5f)
+                    combat_player_melee_attack(gs);
+            }
+        }
+        if (window.seconds < 8) return true;
+        report(phase <= 2 ? "nether" : "end", &window);
+        window = (FrameStats){0};
+        if (phase == 1 || phase == 6) {
+            Dimension expected = gs->world->dimension;
+            if (!game_save_world(gs) || !game_load_existing_world(gs) ||
+                gs->world->dimension != expected) return false;
+        } else if (phase == 4 || phase == 5) {
+            if (phase == 4 && (gs->guardian_health <= 0 || gs->guardian_health > 48)) return false;
+            if (gs->end_defeated != (phase == 5)) return false;
+            fprintf(stderr, "REALMS guardian_hp=%.1f\n", gs->guardian_health);
+        } else {
+            if (!dynamics_try_interact_block(gs, 8, 71, 5) || !game_commit_travel(gs) ||
+                gs->world->dimension != DIM_OVERWORLD) return false;
+            if (phase == 7) {
+                if (!gs->end_defeated || inventory_count_item(&gs->player.inv, (ItemId)BLOCK_STAR_CORE) != 1)
+                    return false;
+                fprintf(stderr, "REALMS_COMPLETE nether=1 end=1 reloads=2 boss_defeated=1 star_core=1 returned=1\n");
+                gs->running = false;
+            }
+        }
+    }
+    fprintf(stderr, "REALMS phase=%d dimension=%d victory=%d\n", phase, gs->world->dimension, gs->end_defeated);
+    gs->autodemo_phase++;
+    return true;
+}
+
 static void press_action(InputState *in, GameAction act) {
     if (!in->down[act]) {
         in->pressed[act] = true;
@@ -159,8 +210,12 @@ static void press_action(InputState *in, GameAction act) {
 void autodemo_init(GameState *gs, int argc, char **argv) {
     if (!gs) return;
     bool trigger = file_exists("/tmp/camada_zero_autodemo") || file_exists("./autodemo.flag");
-    storage = explore = false;
+    storage = explore = realms = false;
     for (int i = 1; i < argc; i++) {
+        if (argv[i] && strcmp(argv[i], "--realms-bench") == 0) {
+            trigger = storage = realms = true;
+            break;
+        }
         if (argv[i] && strcmp(argv[i], "--storage-bench") == 0) {
             trigger = explore = storage = true;
             break;
@@ -178,7 +233,7 @@ void autodemo_init(GameState *gs, int argc, char **argv) {
 
     gs->autodemo_active = true;
     gs->autodemo_timer = 0.0f;
-    gs->autodemo_duration = explore ? 120.f : 15.f;
+    gs->autodemo_duration = realms ? 48.f : explore ? 120.f : 15.f;
     gs->autodemo_phase = 0;
     g_demo_frames = 0;
     g_demo_min_fps = 9999.0f;
@@ -213,6 +268,12 @@ void autodemo_init(GameState *gs, int argc, char **argv) {
         gs->running = false;
         return;
     }
+    if (realms) {
+        window = (FrameStats){0};
+        gs->player.inv.selected_hotbar = 0;
+        gs->player.inv.slots[0] = (ItemStack){ITEM_DIAMOND_SWORD, 1, 500};
+        return;
+    }
     if (explore) {
         before_reload = 0;
         total = loading = crossing = window = (FrameStats){0};
@@ -226,6 +287,14 @@ void autodemo_init(GameState *gs, int argc, char **argv) {
 
 void autodemo_update(GameState *gs, float dt) {
     if (!gs || !gs->autodemo_active) return;
+    if (realms) {
+        if (!realm_step(gs, dt)) {
+            fprintf(stderr, "REALMS_FAILED phase=%d\n", gs->autodemo_phase);
+            gs->benchmark_failed = true;
+            gs->running = false;
+        }
+        return;
+    }
     if (explore) {
         explore_update(gs, dt);
         return;

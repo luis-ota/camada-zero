@@ -1,6 +1,7 @@
 #include "core/blocks.h"
 #include <string.h>
 
+_Static_assert((int)BLOCK_COUNT <= (int)ITEM_STICK, "Block IDs overlap non-block items");
 static BlockDef g_block_defs[BLOCK_COUNT];
 static ItemDef g_item_defs[ITEM_COUNT];
 static bool g_initialized = false;
@@ -132,6 +133,16 @@ void blocks_init(void) {
     reg_blk(BLOCK_CACTUS, "Cactus", 46, 47, 73, 47, RENDER_SHAPE_CACTUS, F_GLAS, 0, 0, 0.4f, TOOL_NONE, TIER_HAND, (ItemId)BLOCK_CACTUS, 1, 1);
     reg_blk(BLOCK_SUGAR_CANE, "Sugar Cane", 31, 31, 31, 31, RENDER_SHAPE_CROSS, F_DECO, 0, 0, 0.05f, TOOL_NONE, TIER_HAND, (ItemId)BLOCK_SUGAR_CANE, 1, 1);
 
+    /* Other realms. Gates and the trophy can be recovered even by hand. */
+    BLK_ALL(BLOCK_CINDERSTONE, "Cinderstone", 176, 1.2f, TOOL_PICKAXE, TIER_WOOD, BLOCK_CINDERSTONE);
+    BLK_ALL(BLOCK_ENDSTONE, "Endstone", 177, 2.5f, TOOL_PICKAXE, TIER_STONE, BLOCK_ENDSTONE);
+    reg_blk(BLOCK_GLOW_CRYSTAL, "Glow Crystal", 178, 178, 178, 178, RENDER_SHAPE_CUBE, F_CUBE, 15, 15, 0.6f, TOOL_PICKAXE, TIER_HAND, (ItemId)BLOCK_GLOW_CRYSTAL, 1, 1);
+    BLK_ALL(BLOCK_VOID_BRICK, "Void Brick", 179, 4.0f, TOOL_PICKAXE, TIER_STONE, BLOCK_VOID_BRICK);
+    reg_blk(BLOCK_EMBER_ORE, "Ember Ore", 180, 180, 180, 180, RENDER_SHAPE_CUBE, F_CUBE, 7, 15, 3.0f, TOOL_PICKAXE, TIER_IRON, (ItemId)BLOCK_EMBER_ORE, 1, 1);
+    reg_blk(BLOCK_NETHER_GATE, "Nether Gate", 181, 181, 181, 181, RENDER_SHAPE_CUBE, F_CUBE, 15, 15, 3.0f, TOOL_PICKAXE, TIER_HAND, (ItemId)BLOCK_NETHER_GATE, 1, 1);
+    reg_blk(BLOCK_END_GATE, "End Gate", 182, 182, 182, 182, RENDER_SHAPE_CUBE, F_CUBE, 15, 15, 3.0f, TOOL_PICKAXE, TIER_HAND, (ItemId)BLOCK_END_GATE, 1, 1);
+    reg_blk(BLOCK_STAR_CORE, "Star Core", 183, 183, 183, 183, RENDER_SHAPE_CUBE, F_CUBE, 15, 15, 1.0f, TOOL_PICKAXE, TIER_HAND, (ItemId)BLOCK_STAR_CORE, 1, 1);
+
     /* Block Items (1 .. BLOCK_COUNT - 1) */
     for (int i = 1; i < BLOCK_COUNT; i++) {
         const BlockDef *b = &g_block_defs[i];
@@ -141,7 +152,7 @@ void blocks_init(void) {
             i == BLOCK_CRAFTING_TABLE || i == BLOCK_CHEST) fuel = 300;
         else if (i == BLOCK_WOOD_SLAB) fuel = 150;
         else if (i == BLOCK_COAL_BLOCK) fuel = 16000;
-        reg_item((ItemId)i, b->name ? b->name : "Block", (i == BLOCK_BED || i == BLOCK_DOOR) ? 1 : 64,
+        reg_item((ItemId)i, b->name ? b->name : "Block", (i == BLOCK_BED || i == BLOCK_DOOR || i == BLOCK_STAR_CORE) ? 1 : 64,
                  (b->tile_front != b->tile_side) ? b->tile_front : b->tile_side, (BlockId)i, fuel);
     }
 

@@ -192,11 +192,17 @@ static void place_ore_vein(Chunk *c, uint32_t seed, int x, int y, int z, BlockId
 static void place_region_structures(World *w, Chunk *c, int32_t bwx, int32_t bwz,
                                     const int surf_y[CHUNK_W][CHUNK_D], uint8_t *max_y);
 
+#include "dimension_terrain.inc"
+
 void worldgen_generate_chunk(World *w, Chunk *c) {
     if (!w || !c) return;
     uint32_t seed = w->seed;
 
     memset(c->meta, 0, sizeof(c->meta));
+    if (w->dimension == DIM_NETHER || w->dimension == DIM_END) {
+        generate_dimension(w, c);
+        return;
+    }
 
     int base_wx = c->cx * CHUNK_W;
     int base_wz = c->cz * CHUNK_D;
@@ -868,6 +874,12 @@ static bool chunk_col_clear_at(World *w, Chunk *tmp, int32_t x, int32_t z, int h
 }
 
 void worldgen_find_spawn(World *w, float *out_x, float *out_y, float *out_z) {
+    if (w && (w->dimension == DIM_NETHER || w->dimension == DIM_END)) {
+        if (out_x) *out_x = 8.5f;
+        if (out_y) *out_y = 71.0f;
+        if (out_z) *out_z = 8.5f;
+        return;
+    }
     uint32_t seed = w ? w->seed : 12345u;
     int32_t best_x = 8, best_z = 8;
     int best_h = 52;

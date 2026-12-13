@@ -749,7 +749,7 @@ void ui_update(GameState *gs, float dt) {
             int nvalid = 0;
             for (int i = 1; i < ITEM_COUNT; i++) {
                 const ItemDef *d = item_get_def((ItemId)i);
-                if (d && d->name && d->id != ITEM_NONE) {
+                if (d && d->name && d->id != ITEM_NONE && i != BLOCK_STAR_CORE) {
                     valid_items[nvalid++] = i;
                 }
             }
@@ -777,7 +777,11 @@ void ui_update(GameState *gs, float dt) {
 
         case SCREEN_GAMEOVER: {
             if (confirm) {
-                player_respawn(gs);
+                if (gs->world && gs->world->dimension != DIM_OVERWORLD) {
+                    gs->destination = DIM_OVERWORLD;
+                    gs->travel_pending = true;
+                    if (!game_commit_travel(gs)) break;
+                } else player_respawn(gs);
                 ui->screen = SCREEN_PLAYING;
                 audio_play(SFX_UI_CONFIRM, 0.7f);
             } else if (in->pressed[ACT_B]) {
@@ -1213,7 +1217,7 @@ void menus_render(GameState *gs) {
             int nvalid = 0;
             for (int i = 1; i < ITEM_COUNT; i++) {
                 const ItemDef *d = item_get_def((ItemId)i);
-                if (d && d->name && d->id != ITEM_NONE) {
+                if (d && d->name && d->id != ITEM_NONE && i != BLOCK_STAR_CORE) {
                     valid_items[nvalid++] = i;
                 }
             }

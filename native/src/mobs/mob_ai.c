@@ -71,7 +71,7 @@ static void mob_apply_physics(GameState *gs, Mob *m, int mob_idx, float dt) {
     m->in_water = (body_b == BLOCK_WATER || feet_b == BLOCK_WATER);
     bool in_lava = (body_b == BLOCK_LAVA || feet_b == BLOCK_LAVA);
 
-    if (in_lava) {
+    if (in_lava && m->type != MOB_SLAGBACK && m->type != MOB_CINDER_POD) {
         m->burn_timer += dt * 3.0f;
         if (m->burn_timer >= 1.0f) {
             m->burn_timer -= 1.0f;
@@ -177,6 +177,82 @@ static void mob_wander_ai(GameState *gs, Mob *m, float speed, float dt) {
     m->pitch = cz_lerpf(m->pitch, 0.0f, dt * 6.0f);
 }
 
+/* A volley commits to a bearing during its windup. Sidestepping beats tracking. */
+static void fire_shards(GameState *gs, Mob *m, Vec3 origin, float range, int wings) {
+    const float speed = 21.0f;
+    float t = range / speed;
+    float rise = gs->player.y + 1.0f - origin.y + 9.0f * t * t;
+    for (int i = -wings; i <= wings; ++i) {
+        float yaw = m->target_yaw + i * 0.18f;
+        Vec3 aim = {mob_fwd_x(yaw) * range, rise, mob_fwd_z(yaw) * range};
+        combat_fire_arrow(gs, false, origin, aim, speed, gs->difficulty == DIFF_HARD ? 4.0f : 3.0f);
+    }
+}
+
+static void orrery_tick(GameState *gs, Mob *m, float dt) {
+    Player *p = &gs->player;
+    bool fractured = m->health <= m->max_health * 0.5f;
+    m->anim_phase += dt * (fractured ? 3.5f : 2.0f);
+    float dx = p->x - m->x, dz = p->z - m->z;
+    float range = sqrtf(dx * dx + dz * dz);
+    Vec3 core = {m->x, m->y + 1.5f, m->z};
+    Vec3 target = {p->x, p->y + 1.0f, p->z};
+    bool engaged = !p->dead && range < 75.0f && fabsf(target.y - core.y) < 18.0f;
+    bool attacks = engaged && gs->mode == GAMEMODE_SURVIVAL && gs->difficulty != DIFF_PEACEFUL;
+    if (!attacks) m->ai_state = MOB_AI_IDLE;
+    if (!engaged) return;
+
+    m->ai_timer -= dt;
+    if (m->ai_state == MOB_AI_RECOVER && m->ai_timer > 0) return;
+    if (m->ai_state == MOB_AI_PULSE || m->ai_state == MOB_AI_VOLLEY) {
+        if (m->ai_timer > 0) return;
+        bool clear = mob_has_line_of_sight(gs->world, core, target);
+        if (m->ai_state == MOB_AI_PULSE) {
+            particles_spawn_burst(gs->particles, m->x, m->y, m->z, 255, 154, 55, 18);
+            audio_play(SFX_EXPLODE, gs->settings.sfx_volume * 0.65f);
+            if (clear && range <= ORRERY_PULSE_RADIUS && fabsf(target.y - core.y) < 3.0f) {
+                float scale = 5.0f / fmaxf(0.1f, range);
+                player_damage(gs, gs->difficulty == DIFF_HARD ? 6.0f : 4.0f,
+                              dx * scale, 3.0f, dz * scale);
+            }
+        } else if (clear) {
+            fire_shards(gs, m, core, range, fractured ? 2 : 1);
+        }
+        m->ai_state = MOB_AI_RECOVER;
+        m->ai_timer = fractured ? 0.9f : 1.25f;
+        m->attack_cooldown = fractured ? 1.7f : 2.5f;
+        return;
+    }
+
+    m->yaw = mob_yaw_from_dir(dx, dz);
+    m->ai_state = MOB_AI_CHASE;
+    if (attacks && range <= 18.0f && m->attack_cooldown <= 0 &&
+        mob_has_line_of_sight(gs->world, core, target)) {
+        m->target_yaw = m->yaw;
+        m->ai_state = range <= ORRERY_PULSE_RADIUS ? MOB_AI_PULSE : MOB_AI_VOLLEY;
+        m->ai_timer = fractured ? 0.85f : 1.1f;
+        audio_play(SFX_CREEPER_HISS, gs->settings.sfx_volume * 0.7f);
+        return;
+    }
+
+    /* Hover over gaps, climb low obstacles, and stay on the main island. */
+    float hw = m->width * 0.5f;
+    float step = range > 2.8f ? dt * (fractured ? 4.4f : 3.3f) / range : 0;
+    float nx = m->x + dx * step, nz = m->z + dz * step;
+    float rx = nx - 8.5f, rz = nz - 8.5f;
+    if (rx * rx + rz * rz > 29.0f * 29.0f) return;
+    float goal = cz_clampf(p->y + 0.1f, 67.0f, 74.0f);
+    if (mob_aabb_collides(gs->world, nx, m->y, nz, hw, m->height)) {
+        goal = fminf(m->y + 1.0f, 76.0f);
+    } else {
+        m->x = nx;
+        m->z = nz;
+    }
+    float ny = m->y + cz_clampf(goal - m->y, -dt * 4, dt * 4);
+    if (ny != m->y && !mob_aabb_collides(gs->world, m->x, ny, m->z, hw, m->height))
+        m->y = ny;
+}
+
 void mob_ai_tick(GameState *gs, Mob *m, int mob_idx, float dt) {
     if (m->hurt_timer > 0.0f) {
         m->hurt_timer -= dt;
@@ -187,6 +263,10 @@ void mob_ai_tick(GameState *gs, Mob *m, int mob_idx, float dt) {
         if (m->attack_cooldown < 0.0f) m->attack_cooldown = 0.0f;
     }
 
+    if (m->type == MOB_SHARD_ORRERY) {
+        orrery_tick(gs, m, dt);
+        return;
+    }
     mob_tick_sunlight_burn(gs, m, mob_idx, dt);
     if (!m->active) return;
 
@@ -231,6 +311,43 @@ void mob_ai_tick(GameState *gs, Mob *m, int mob_idx, float dt) {
         } else {
             float speed = (m->type == MOB_CHICKEN) ? 1.5f : 1.8f;
             mob_wander_ai(gs, m, speed, dt);
+        }
+    } else if (m->type == MOB_CINDER_POD || m->type == MOB_SLAGBACK) {
+        if (!can_target_player) {
+            mob_wander_ai(gs, m, 1.2f, dt);
+        } else {
+            bool pod = m->type == MOB_CINDER_POD;
+            float facing = mob_yaw_from_dir(dx, dz);
+            if (m->ai_state != MOB_AI_VOLLEY) m->target_yaw = facing;
+            m->yaw = lerp_angle(m->yaw, m->target_yaw, dt * 12);
+            float speed = pod ? 1.9f : 3.2f;
+            if (pod && (m->ai_state == MOB_AI_VOLLEY || dist < 13.0f)) {
+                speed = 0;
+                if (m->ai_state == MOB_AI_VOLLEY) {
+                    m->ai_timer -= dt;
+                    if (m->ai_timer <= 0) {
+                        fire_shards(gs, m, eyes, horiz_dist, 0);
+                        m->attack_cooldown = 2.2f;
+                        m->ai_state = MOB_AI_IDLE;
+                    }
+                } else if (m->attack_cooldown <= 0) {
+                    m->ai_state = MOB_AI_VOLLEY;
+                    m->ai_timer = 0.55f;
+                }
+            } else if (!pod && dist <= 1.65f) {
+                speed = 0;
+                if (m->attack_cooldown <= 0) {
+                    player_damage(gs, gs->difficulty == DIFF_HARD ? 4.0f : 3.0f,
+                                  mob_fwd_x(facing) * 4, 2.8f, mob_fwd_z(facing) * 4);
+                    m->attack_cooldown = 1.4f;
+                }
+            } else {
+                m->ai_state = MOB_AI_CHASE;
+                if (!pod && dist < 5.0f && m->attack_cooldown <= 0) speed = 5.8f;
+            }
+            if (m->on_ground && mob_ahead_is_hazard(gs->world, m->x, m->y, m->z, facing)) speed = 0;
+            m->vx = mob_fwd_x(facing) * speed;
+            m->vz = mob_fwd_z(facing) * speed;
         }
     } else if (m->type == MOB_CREEPER) {
         if (can_target_player && m->ai_state == MOB_AI_FUSE) {

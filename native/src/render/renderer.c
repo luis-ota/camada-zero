@@ -1,4 +1,5 @@
 #include "mesh.h"
+#include "sky.h"
 #include "core/game.h"
 #include <GLES2/gl2.h>
 #include <stdio.h>
@@ -12,19 +13,6 @@ typedef struct {
     uint8_t r, g, b, a;
 } RenderVert3D;
 
-typedef struct {
-    float horizon[3];
-    float zenith[3];
-    float fog[3];
-    float sky_brightness;
-    float sky_tint[3];
-    float star_alpha;
-} SkyColors;
-
-extern void sky_compute_colors(float tod, SkyColors *out);
-extern void sky_render(Renderer *r, const Camera *cam, const SkyColors *sc,
-                       float time_of_day, float total_time);
-
 extern void entity_render_visible(Renderer *r, const GameState *gs, float sky_brightness,
                                   const Camera *cam);
 
@@ -35,7 +23,7 @@ extern void entity_render_visible(Renderer *r, const GameState *gs, float sky_br
 typedef struct {
     GLuint prog;
     GLint u_vp, u_sec_origin, u_atlas;
-    GLint u_sky_bright, u_sky_tint, u_fog_color, u_fog_start, u_fog_end, u_cam_pos;
+    GLint u_sky_bright, u_sky_tint, u_ambient, u_fog_color, u_fog_start, u_fog_end, u_cam_pos;
 } ChunkProg;
 
 struct Renderer {
@@ -142,6 +130,7 @@ static const char *CHUNK_VS =
     "uniform mat4 u_vp;\n"
     "uniform vec3 u_sec_origin;\n"
     "uniform float u_sky_bright;\n"
+    "uniform float u_ambient;\n"
     "uniform vec3 u_sky_tint;\n"
     "uniform float u_fog_start;\n"
     "uniform float u_fog_end;\n"
@@ -155,7 +144,7 @@ static const char *CHUNK_VS =
     "    float tx = mod(a_tile, 16.0);\n"
     "    float ty = floor(a_tile / 16.0);\n"
     "    v_uv = vec2(tx, ty) * 0.0625 + clamp(a_uv, 0.125, 15.875) * 0.00390625;\n"
-    "    float sky = (a_light.x / 15.0) * u_sky_bright;\n"
+    "    float sky = max(u_ambient, (a_light.x / 15.0) * u_sky_bright);\n"
     "    float blk = a_light.y / 15.0;\n"
     "    vec3 lsky = vec3(sky * 0.96, sky * 0.98, sky) * u_sky_tint;\n"
     "    vec3 lblk = vec3(blk * 1.08, blk * 0.80, blk * (0.28 + 0.24 * blk));\n"
@@ -203,6 +192,7 @@ static void init_chunk_prog(ChunkProg *cp, const char *fs_src) {
     cp->u_sec_origin = glGetUniformLocation(cp->prog, "u_sec_origin");
     cp->u_atlas = glGetUniformLocation(cp->prog, "u_atlas");
     cp->u_sky_bright = glGetUniformLocation(cp->prog, "u_sky_bright");
+    cp->u_ambient = glGetUniformLocation(cp->prog, "u_ambient");
     cp->u_sky_tint = glGetUniformLocation(cp->prog, "u_sky_tint");
     cp->u_fog_color = glGetUniformLocation(cp->prog, "u_fog_color");
     cp->u_fog_start = glGetUniformLocation(cp->prog, "u_fog_start");
@@ -807,7 +797,7 @@ static void draw_held_item(Renderer *r, const GameState *gs) {
 
     /* Sample world lighting at player eye so hand/item blends naturally with day/night/torches */
     uint8_t pl = world_get_light(gs->world, cz_floori(p->x), cz_floori(p->y + p->eye_height), cz_floori(p->z));
-    float sky_l = ((float)light_get_sky(pl) / 15.0f) * r->sky.sky_brightness;
+    float sky_l = fmaxf(r->sky.ambient, ((float)light_get_sky(pl) / 15.0f) * r->sky.sky_brightness);
     float blk_l = (float)light_get_block(pl) / 15.0f;
     if (is_torch && blk_l < 0.85f) blk_l = 0.85f;
     float lr = cz_clampf(fmaxf(sky_l * r->sky.sky_tint[0], blk_l), 0.36f, 1.0f);
@@ -958,7 +948,7 @@ void renderer_begin_frame(Renderer *r, GameState *gs) {
     }
 
     if (gs && gs->world) {
-        sky_compute_colors(gs->world->time_of_day, &r->sky);
+        sky_compute_colors(gs->world->dimension, gs->world->time_of_day, &r->sky);
         if (gs->player.head_underwater) {
             r->sky.fog[0] = 0.08f; r->sky.fog[1] = 0.22f; r->sky.fog[2] = 0.55f;
         } else if (gs->player.in_lava) {
@@ -1081,8 +1071,9 @@ void renderer_render_world(Renderer *r, GameState *gs) {
         vis[j + 1] = key;
     }
 
-    float fog_end = (float)(r->radius * CHUNK_W);
-    float fog_start = fog_end * 0.62f;
+    float range = (float)(r->radius * CHUNK_W);
+    float fog_end = range * r->sky.fog_end_ratio;
+    float fog_start = range * r->sky.fog_start_ratio;
     if (p->head_underwater) { fog_start = 2.0f; fog_end = 18.0f; }
     else if (p->in_lava) { fog_start = 1.0f; fog_end = 6.0f; }
 
@@ -1110,6 +1101,7 @@ void renderer_render_world(Renderer *r, GameState *gs) {
         glUniformMatrix4fv(cp->u_vp, 1, GL_FALSE, r->cam.vp.m);
         glUniform1i(cp->u_atlas, 0);
         glUniform1f(cp->u_sky_bright, r->sky.sky_brightness);
+        glUniform1f(cp->u_ambient, r->sky.ambient);
         glUniform3fv(cp->u_sky_tint, 1, r->sky.sky_tint);
         glUniform3fv(cp->u_fog_color, 1, r->sky.fog);
         glUniform1f(cp->u_fog_start, fog_start);

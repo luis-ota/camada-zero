@@ -1,4 +1,4 @@
-#include "core/render_api.h"
+#include "sky.h"
 #include <GLES2/gl2.h>
 #include <math.h>
 
@@ -7,15 +7,6 @@ typedef struct {
     float u, v;
     uint8_t r, g, b, a;
 } RenderVert3D;
-
-typedef struct {
-    float horizon[3];
-    float zenith[3];
-    float fog[3];
-    float sky_brightness;
-    float sky_tint[3];
-    float star_alpha;
-} SkyColors;
 
 /* Provided by renderer.c */
 extern void renderer_draw_3d_tris(Renderer *r, const RenderVert3D *verts, int vert_count);
@@ -26,7 +17,9 @@ static void lerp3(float out[3], const float a[3], const float b[3], float t) {
     out[2] = cz_lerpf(a[2], b[2], t);
 }
 
-void sky_compute_colors(float tod, SkyColors *out) {
+void sky_compute_colors(Dimension dimension, float tod, SkyColors *out) {
+    if (sky_dimension_colors(dimension, out)) return;
+    *out = (SkyColors){.fog_start_ratio = 0.62f, .fog_end_ratio = 1.0f};
     /* tod: 0.0=dawn, 0.25=noon, 0.5=dusk, 0.75=midnight */
     static const float day_zenith[3]   = {0.18f, 0.46f, 0.92f};
     static const float day_horiz[3]    = {0.64f, 0.82f, 0.99f};
@@ -181,10 +174,31 @@ void sky_render(Renderer *r, const Camera *cam, const SkyColors *sc,
         RenderVert3D t1 = mk_sky_v(x1, py + 62.0f, z1, zr, zg, zb, 255);
         RenderVert3D top = mk_sky_v(px, py + 78.0f, pz, zr, zg, zb, 255);
 
+        if (sc->sunless) {
+            b0.y = b1.y = py - 62.0f;
+            b0.r = b1.r = zr;
+            b0.g = b1.g = zg;
+            b0.b = b1.b = zb;
+            RenderVert3D bottom = mk_sky_v(px, py - 78.0f, pz, zr, zg, zb, 255);
+            push_tri(s_sky_buf, &cnt, max_v, b1, b0, bottom);
+        }
         push_quad3d(s_sky_buf, &cnt, max_v, b0, b1, h1, h0);
         push_quad3d(s_sky_buf, &cnt, max_v, h0, h1, m1, m0);
         push_quad3d(s_sky_buf, &cnt, max_v, m0, m1, t1, t0);
         push_tri(s_sky_buf, &cnt, max_v, t0, t1, top);
+    }
+
+    glDisable(GL_DEPTH_TEST);
+    glDepthMask(GL_FALSE);
+    glDisable(GL_CULL_FACE);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    if (sc->sunless) {
+        renderer_draw_3d_tris(r, s_sky_buf, cnt);
+        glEnable(GL_DEPTH_TEST);
+        glDepthMask(GL_TRUE);
+        glEnable(GL_CULL_FACE);
+        return;
     }
 
     /* 2. Twinkling night starfield */
@@ -242,11 +256,6 @@ void sky_render(Renderer *r, const Camera *cam, const SkyColors *sc,
     push_celestial_quad(s_sky_buf, &cnt, max_v, moon_x, moon_y, sun_z, sa_ang, -ca, 0.0f,
                         4.2f, 232, 238, 252, 255);
 
-    glDisable(GL_DEPTH_TEST);
-    glDepthMask(GL_FALSE);
-    glDisable(GL_CULL_FACE);
-    glEnable(GL_BLEND);
-    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     renderer_draw_3d_tris(r, s_sky_buf, cnt);
 
     /* 4. Thick 3D volumetric blocky Minecraft clouds drifting overhead */

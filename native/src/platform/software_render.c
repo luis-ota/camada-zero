@@ -1,4 +1,5 @@
 #include "core/render_api.h"
+#include "render/sky.h"
 #include "core/game.h"
 #include <math.h>
 #include <stdlib.h>
@@ -176,7 +177,18 @@ void renderer_render_world(Renderer *r, GameState *gs) {
 
     int zr, zg, zb, hr, hg, hb;
     float sun_bright;
-    compute_sky_colors(w->time_of_day, &zr, &zg, &zb, &hr, &hg, &hb, &sun_bright);
+    SkyColors sky = {.fog_start_ratio = 14.0f / 24.0f, .fog_end_ratio = 1.0f};
+    if (sky_dimension_colors(w->dimension, &sky)) {
+        zr = (int)(sky.zenith[0] * 255.0f);
+        zg = (int)(sky.zenith[1] * 255.0f);
+        zb = (int)(sky.zenith[2] * 255.0f);
+        hr = (int)(sky.horizon[0] * 255.0f);
+        hg = (int)(sky.horizon[1] * 255.0f);
+        hb = (int)(sky.horizon[2] * 255.0f);
+        sun_bright = sky.sky_brightness;
+    } else {
+        compute_sky_colors(w->time_of_day, &zr, &zg, &zb, &hr, &hg, &hb, &sun_bright);
+    }
 
     float cy = cosf(p->yaw), sy = sinf(p->yaw);
     float cp = cosf(p->pitch), sp = sinf(p->pitch);
@@ -201,9 +213,15 @@ void renderer_render_world(Renderer *r, GameState *gs) {
         row_off[py] = (Vec3){ up.x * s, up.y * s, up.z * s };
     }
 
-    const int32_t max_dist_fp = 24 * FP_ONE;
-    const int32_t fog_start_fp = 14 * FP_ONE;
+    const float max_dist = 24.0f * sky.fog_end_ratio;
+    const int32_t max_dist_fp = (int32_t)(max_dist * FP_ONE);
+    const int32_t fog_start_fp = (int32_t)(24.0f * sky.fog_start_ratio * FP_ONE);
+    const int fog_step = (max_dist_fp - fog_start_fp) >> 8;
     const int sun_b_fp = (int)(sun_bright * 256.0f);
+    const int ambient = (int)(sky.ambient * 255.0f);
+    const int tint_r = (int)(sky.sky_tint[0] * 256.0f);
+    const int tint_g = (int)(sky.sky_tint[1] * 256.0f);
+    const int tint_b = (int)(sky.sky_tint[2] * 256.0f);
 
     const int32_t eye_bx = cz_floori(eye.x), eye_by = cz_floori(eye.y), eye_bz = cz_floori(eye.z);
     const int32_t eye_x_fp = (int32_t)(eye.x * FP_ONE);
@@ -219,6 +237,10 @@ void renderer_render_world(Renderer *r, GameState *gs) {
 
     for (int py = 0; py < SW_H; py++) {
         int sky_fp = cz_clampi((int)((1.0f - ((float)py + 0.5f) / SW_H) * 256.0f), 0, 256);
+        if (sky.sunless) {
+            /* Anchor the glow to the world horizon, including below floating terrain. */
+            sky_fp = cz_clampi((int)(fabsf(fwd.y + row_off[py].y) * 392.0f), 0, 256);
+        }
         int bg_r = hr + (((zr - hr) * sky_fp) >> 8);
         int bg_g = hg + (((zg - hg) * sky_fp) >> 8);
         int bg_b = hb + (((zb - hb) * sky_fp) >> 8);
@@ -236,7 +258,7 @@ void renderer_render_world(Renderer *r, GameState *gs) {
 
             if (eye_by >= CHUNK_H && dy >= 0.0f) {
                 row_col[px] = pack_xrgb((uint8_t)bg_r, (uint8_t)bg_g, (uint8_t)bg_b);
-                row_z[px] = 24.0f;
+                row_z[px] = max_dist;
                 continue;
             }
 
@@ -327,7 +349,7 @@ void renderer_render_world(Renderer *r, GameState *gs) {
                     AABB panel = door_box(cx * CHUNK_W + lx, by, cz * CHUNK_D + lz, door_meta);
                     float distance;
                     int axis = -1;
-                    if (!ray_aabb_intersect(eye, (Vec3){dx, dy, dz}, panel, 24.f, &distance, &axis) ||
+                    if (!ray_aabb_intersect(eye, (Vec3){dx, dy, dz}, panel, max_dist, &distance, &axis) ||
                         axis < 0) continue;
                     t_fp = (int32_t)(distance * FP_ONE);
                     hit_axis = axis;
@@ -370,7 +392,7 @@ void renderer_render_world(Renderer *r, GameState *gs) {
                 if (in_water) { fr = (fr + 24) >> 1; fg = (fg + 78) >> 1; fb_c = (fb_c + 165) >> 1; }
                 if (p->head_underwater) { fr = (fr + 16) >> 1; fg = (fg + 56) >> 1; fb_c = (fb_c + 138) >> 1; }
                 row_col[px] = pack_xrgb((uint8_t)fr, (uint8_t)fg, (uint8_t)fb_c);
-                row_z[px] = 24.0f;
+                row_z[px] = max_dist;
                 continue;
             }
 
@@ -383,6 +405,7 @@ void renderer_render_world(Renderer *r, GameState *gs) {
                 else packed_l = world_get_light(w, bx_w + nx, lny, bz_w + nz);
             }
             int sky_l = ((packed_l >> 4) * 17 * sun_b_fp) >> 8;
+            if (sky_l < ambient) sky_l = ambient;
             int blk_l = (packed_l & 0x0F) * 17;
             int l_fp = 44 + ((((sky_l > blk_l) ? sky_l : blk_l) * 212) >> 8);
             int shade_fp = (l_fp * face_fp) >> 8;
@@ -390,13 +413,18 @@ void renderer_render_world(Renderer *r, GameState *gs) {
             int cr = (hit_cr * shade_fp) >> 8;
             int cg = (hit_cg * shade_fp) >> 8;
             int cb = (hit_cb * shade_fp) >> 8;
+            if (sky.sunless && sky_l > blk_l) {
+                cr = (cr * tint_r) >> 8;
+                cg = (cg * tint_g) >> 8;
+                cb = (cb * tint_b) >> 8;
+            }
 
             if (p->target.hit && bx_w == p->target.bx && by == p->target.by && bz_w == p->target.bz) {
                 if (hit_tu == 0 || hit_tu == 15 || hit_tv == 0 || hit_tv == 15) { cr >>= 2; cg >>= 2; cb >>= 2; }
             }
             if (in_water) { cr = (cr + 24) >> 1; cg = (cg + 78) >> 1; cb = (cb + 165) >> 1; }
             if (t_fp > fog_start_fp) {
-                int fog_fp = cz_clampi((t_fp - fog_start_fp) / 2560, 0, 256);
+                int fog_fp = cz_clampi((t_fp - fog_start_fp) / fog_step, 0, 256);
                 cr += ((hr - cr) * fog_fp) >> 8;
                 cg += ((hg - cg) * fog_fp) >> 8;
                 cb += ((hb - cb) * fog_fp) >> 8;

@@ -22,6 +22,12 @@ typedef struct {
 } PendingFile;
 
 static bool chunk_path(const World *w, const Chunk *c, bool flat, char *path) {
+    if (w->dimension != DIM_OVERWORLD) {
+        int n = snprintf(path, SAVE_PATH_SIZE, "%s/chunks/seed_%08x/%s/c_%d_%d.dat",
+                         w->save_dir, (unsigned)w->seed, w->dimension == DIM_NETHER ? "nether" : "end",
+                         (int)c->cx, (int)c->cz);
+        return n > 0 && n < SAVE_PATH_SIZE;
+    }
     int n = flat
         ? snprintf(path, SAVE_PATH_SIZE, "%s/chunks/c_%d_%d.dat",
                    w->save_dir, (int)c->cx, (int)c->cz)

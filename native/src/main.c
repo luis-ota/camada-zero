@@ -184,6 +184,11 @@ int main(int argc, char **argv) {
             }
             player_update(gs, dt);
             if (!gs->player.dead) gameplay_update_interaction(gs, dt);
+            if (gs->travel_pending) {
+                game_commit_travel(gs);
+                fluid_accum = 0;
+                continue;
+            }
             dropped_items_update(gs, dt);
             dynamics_update(gs, dt);
             mobs_update(gs, dt);

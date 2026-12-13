@@ -213,6 +213,51 @@ static inline uint8_t mod_c(int base, uint8_t mod) {
     return (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v));
 }
 
+/* Center and half-extents in the creature's local frame. */
+static void shard_box(Renderer *r, const Mob *m, float yaw, float x, float y, float z,
+                      float w, float h, float d, uint32_t rgb) {
+    push_voxel_box(r, m->x, m->y, m->z, yaw, x, y, z, 0,
+                   -w, -h, -d, w, h, d, 0, rgb >> 16, (rgb >> 8) & 255, rgb & 255, 255);
+}
+
+static void render_orrery(Renderer *r, const Mob *m) {
+    bool pulse = m->ai_state == MOB_AI_PULSE;
+    bool volley = m->ai_state == MOB_AI_VOLLEY;
+    bool fractured = m->health <= m->max_health * 0.5f;
+    uint32_t light = pulse ? 0xff9235 : volley ? 0xfff9bb : fractured ? 0xff58ad : 0x63fff1;
+    uint32_t shell = m->hurt_timer > 0.25f ? 0xfa5361 : 0x533a86;
+    float spin = m->anim_phase;
+    float y = 1.5f + 0.1f * sinf(spin);
+    float gap = m->ai_state == MOB_AI_RECOVER ? 0.96f : 0.73f;
+    /* A spinning star held between two halves of a broken planet. */
+    shard_box(r, m, spin, 0, y, 0, .48f, .48f, .48f, light);
+    shard_box(r, m, -spin, 0, y, 0, .72f, .12f, .12f, 0xfffbe1);
+    shard_box(r, m, -spin, 0, y, 0, .12f, .12f, .72f, 0xfffbe1);
+    for (int s = -1; s <= 1; s += 2) {
+        shard_box(r, m, spin * .4f, 0, y + s * gap, 0, .77f, .19f, .77f, shell);
+        shard_box(r, m, spin * .4f, 0, y + s * (gap + .27f), 0, .44f, .1f, .44f, 0xb48bee);
+        shard_box(r, m, spin, 0, y + s * (gap + .49f), 0, .18f, .16f, .18f, light);
+    }
+    /* One lit satellite per remaining eighth of health. */
+    for (int i = 0; i < 8; ++i) {
+        float angle = i * (float)M_PI / 4;
+        float lift = y + .65f * sinf(angle + spin);
+        float radius = pulse ? 1.7f : 1.25f;
+        shard_box(r, m, angle - spin * .6f, 0, lift, radius, .16f, .35f, .15f, shell);
+        if (m->health * 8 > i * m->max_health)
+            shard_box(r, m, angle - spin * .6f, 0, lift, radius, .19f, .12f, .18f, light);
+    }
+    if (pulse) {
+        for (int i = 0; i < 20; ++i)
+            shard_box(r, m, i * (float)M_PI / 10, 0, .08f, ORRERY_PULSE_RADIUS,
+                      .53f, .07f, .09f, light);
+    } else if (volley) {
+        int wings = fractured ? 2 : 1;
+        for (int i = -wings; i <= wings; ++i)
+            shard_box(r, m, -m->target_yaw + i * .18f, 0, y, 1.85f, .09f, .09f, .38f, light);
+    }
+}
+
 static void render_mob(Renderer *r, const Mob *m, float sky_bright) {
     float lum = (m->hostile || m->hurt_timer > 0.0f) ? cz_clampf(sky_bright + 0.35f, 0.45f, 1.0f)
                                                     : cz_clampf(sky_bright, 0.35f, 1.0f);
@@ -225,6 +270,38 @@ static void render_mob(Renderer *r, const Mob *m, float sky_bright) {
     uint8_t bm = hurt ? (uint8_t)(70.0f * lum) : (uint8_t)(255.0f * lum);
 
     switch (m->type) {
+        case MOB_SHARD_ORRERY:
+            render_orrery(r, m);
+            break;
+        case MOB_SLAGBACK: {
+            uint32_t plate = hurt ? 0xf84c35 : 0x51333d;
+            shard_box(r, m, yaw, 0, .47f, 0, .38f, .22f, .44f, 0xff7624);
+            for (int i = -1; i <= 1; ++i) {
+                shard_box(r, m, yaw, 0, .68f, i * .3f, .43f, .16f, .13f, plate);
+                shard_box(r, m, yaw, 0, .89f, i * .3f, .1f, .08f, .09f, 0xffb538);
+            }
+            for (int s = -1; s <= 1; s += 2) {
+                shard_box(r, m, yaw, s * .32f, .45f, .51f, .085f, .19f, .13f, 0xffe5aa);
+                for (int j = -1; j <= 1; j += 2)
+                    shard_box(r, m, yaw, s * .3f, .2f, j * .29f + swing * s * j * .14f,
+                              .12f, .2f, .12f, plate);
+            }
+            shard_box(r, m, yaw, 0, .56f, .46f, .19f, .045f, .04f, 0xffef72);
+            break;
+        }
+        case MOB_CINDER_POD: {
+            bool open = m->ai_state == MOB_AI_VOLLEY;
+            uint32_t husk = hurt ? 0xff6144 : 0x96334c;
+            shard_box(r, m, yaw, 0, .17f, 0, .31f, .17f, .31f, 0x472a43);
+            shard_box(r, m, yaw, 0, .61f, 0, .14f, .35f, .14f, husk);
+            shard_box(r, m, yaw, 0, 1.19f, 0, .25f, .32f, .25f, open ? 0xfff59e : 0xff8125);
+            for (int i = 0; i < 4; ++i) {
+                float a = yaw + (i + .5f) * (float)M_PI * .5f;
+                shard_box(r, m, a, 0, 1.15f, open ? .44f : .29f, .18f, .41f, .09f, husk);
+                shard_box(r, m, a, 0, 1.6f, open ? .44f : .29f, .1f, .07f, .08f, 0xffbd53);
+            }
+            break;
+        }
         case MOB_PIG: {
             uint8_t pr = mod_c(244, rm), pg = mod_c(164, gm), pb = mod_c(170, bm);
             uint8_t dr = mod_c(216, rm), dg = mod_c(126, gm), db = mod_c(136, bm);
@@ -487,7 +564,8 @@ void entity_render_visible(Renderer *r, const GameState *gs, float sky_brightnes
     /* 1. Mobs */
     for (int i = 0; i < MAX_MOBS; i++) {
         const Mob *m = &gs->mobs[i];
-        if (m->active && visible(cam, m->x, m->y + 1.0f, m->z, 2.5f)) {
+        float radius = m->ai_state == MOB_AI_PULSE ? ORRERY_PULSE_RADIUS + 0.5f : 2.5f;
+        if (m->active && visible(cam, m->x, m->y + 1.0f, m->z, radius)) {
             render_mob(r, m, sky_brightness);
         }
     }
@@ -515,6 +593,13 @@ void entity_render_visible(Renderer *r, const GameState *gs, float sky_brightnes
         const Projectile *p = &gs->projectiles[i];
         if (!p->active || !visible(cam, p->x, p->y, p->z, 0.3f)) continue;
         float yaw = atan2f(p->vx, p->vz);
+        if (!p->from_player && gs->world && gs->world->dimension != DIM_OVERWORLD) {
+            bool ember = gs->world->dimension == DIM_NETHER;
+            push_voxel_box(r, p->x, p->y, p->z, yaw, 0, 0, 0, 0,
+                           -.12f, -.12f, -.24f, .12f, .12f, .24f,
+                           0, ember ? 255 : 111, ember ? 145 : 255, ember ? 40 : 245, 255);
+            continue;
+        }
         push_voxel_box(r, p->x, p->y, p->z, yaw,
                        0, 0, 0, 0,
                        -0.03f, -0.03f, -0.28f, 0.03f, 0.03f, 0.28f,

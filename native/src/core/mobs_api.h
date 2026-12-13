@@ -16,6 +16,9 @@ typedef enum {
     MOB_SKELETON,
     MOB_CREEPER,
     MOB_SPIDER,
+    MOB_SLAGBACK,
+    MOB_CINDER_POD,
+    MOB_SHARD_ORRERY,
     MOB_TYPE_COUNT
 } MobType;
 
@@ -25,8 +28,13 @@ typedef enum {
     MOB_AI_FLEE,
     MOB_AI_CHASE,
     MOB_AI_ATTACK,
-    MOB_AI_FUSE
+    MOB_AI_FUSE,
+    MOB_AI_VOLLEY,
+    MOB_AI_PULSE,
+    MOB_AI_RECOVER
 } MobAIState;
+
+#define ORRERY_PULSE_RADIUS 4.5f
 
 typedef struct {
     MobType type;

@@ -202,7 +202,8 @@ void dynamics_explode(GameState *gs, float x, float y, float z, float radius) {
                 if (dist > radius) continue;
 
                 BlockId blk = world_get_block(w, bx, by, bz);
-                if (blk == BLOCK_AIR || blk == BLOCK_BEDROCK || blk == BLOCK_OBSIDIAN ||
+                if (blk == BLOCK_NETHER_GATE || blk == BLOCK_END_GATE ||
+                    blk == BLOCK_AIR || blk == BLOCK_BEDROCK || blk == BLOCK_OBSIDIAN ||
                     blk == BLOCK_WATER || blk == BLOCK_LAVA) {
                     continue;
                 }
@@ -364,6 +365,19 @@ bool dynamics_try_interact_block(GameState *gs, int32_t x, int32_t y, int32_t z)
     BlockId blk = world_get_block(w, x, y, z);
 
     switch (blk) {
+        case BLOCK_NETHER_GATE:
+        case BLOCK_END_GATE: {
+            Dimension gate = blk == BLOCK_NETHER_GATE ? DIM_NETHER : DIM_END;
+            if (w->dimension != DIM_OVERWORLD && w->dimension != gate) {
+                ui_show_toast(&gs->ui, "Activate this gate in the Overworld", 2.5f);
+            } else if (w->dimension == DIM_END && !gs->end_defeated && gs->mode != GAMEMODE_CREATIVE) {
+                ui_show_toast(&gs->ui, "Defeat the guardian to unlock the exit", 3.f);
+            } else {
+                gs->destination = w->dimension == gate ? DIM_OVERWORLD : gate;
+                gs->travel_pending = true;
+            }
+            return true;
+        }
         case BLOCK_CRAFTING_TABLE:
             gs->ui.crafting_at_table = true;
             gs->ui.screen = SCREEN_CRAFTING;
@@ -397,6 +411,10 @@ bool dynamics_try_interact_block(GameState *gs, int32_t x, int32_t y, int32_t z)
             return true;
 
         case BLOCK_BED:
+            if (w->dimension != DIM_OVERWORLD) {
+                ui_show_toast(&gs->ui, "Beds only work in the Overworld", 2.f);
+                return true;
+            }
             use_bed(gs, x, y, z);
             return true;
 

@@ -308,6 +308,7 @@ static void preflush_chunk(World *w, bool edge_only) {
     if (!job) return;
     atomic_init(&job->done, false);
     job->snapshot.seed = w->seed;
+    job->snapshot.dimension = w->dimension;
     job->snapshot.profile.now = w->profile.now;
     memcpy(job->snapshot.save_dir, w->save_dir, sizeof(w->save_dir));
     job->chunk = *candidate;

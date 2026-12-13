@@ -140,6 +140,18 @@ void hud_render(GameState *gs) {
 
     if (gs->settings.show_hud) {
         draw_play_hud(gs);
+        if (gs->world->dimension == DIM_END && !gs->end_defeated) {
+            for (int i = 0; i < MAX_MOBS; i++) {
+                const Mob *boss = &gs->mobs[i];
+                if (!boss->active || boss->type != MOB_SHARD_ORRERY) continue;
+                const char *title = boss->ai_state == MOB_AI_PULSE ? "PULSE - Move away!" :
+                                    boss->ai_state == MOB_AI_VOLLEY ? "VOLLEY - Dodge!" : "Shard Orrery";
+                font_draw_text_shadow(r, 320 - font_measure_width(title, 1) / 2, 9, title, 1, 248, 231, 255, 255);
+                renderer_draw_rect(r, 229, 21, 182, 7, 19, 9, 35, 220);
+                renderer_draw_rect(r, 230, 22, 180 * boss->health / boss->max_health, 5, 212, 95, 244, 255);
+                break;
+            }
+        }
     } else {
         g_last_hotbar = -1;
     }
@@ -330,7 +342,9 @@ static void draw_notifications(GameState *gs) {
                  gs->fps, gs->mode == GAMEMODE_SURVIVAL ? "Survival" : "Creative", active_mobs);
         snprintf(line2, sizeof(line2), "XYZ: %.1f / %.1f / %.1f", p->x, p->y, p->z);
         snprintf(line3, sizeof(line3), "%s | %s (%02d:%02d)",
-                 biome_get_name(biome), time_phase_name(gs->world->time_of_day), hh, mm);
+                 gs->world->dimension == DIM_NETHER ? "Nether" :
+                 gs->world->dimension == DIM_END ? "The End" : biome_get_name(biome),
+                 time_phase_name(gs->world->time_of_day), hh, mm);
 
         float width = 10 + fmaxf(font_measure_width(line1, 1), fmaxf(font_measure_width(line2, 1),
                                                                    font_measure_width(line3, 1)));

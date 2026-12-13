@@ -64,6 +64,7 @@ typedef struct {
 } Chunk;
 
 typedef struct World World;
+typedef enum { DIM_OVERWORLD, DIM_NETHER, DIM_END, DIM_COUNT } Dimension;
 
 typedef struct {
     double (*now)(void);
@@ -83,6 +84,7 @@ static inline double profile_time(const StreamProfile *p) {
 } while (0)
 
 struct World {
+    Dimension dimension;
     StreamProfile profile;
     uint32_t seed;
     char save_dir[256];

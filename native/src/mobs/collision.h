@@ -41,7 +41,7 @@ static inline bool body_sweep(const World *w, AABB box, float dy, float *feet) {
         if (y >= CHUNK_H) break;
         for (int z = cz_floori(box.min_z); z <= cz_floori(box.max_z); ++z) {
             for (int x = cz_floori(box.min_x); x <= cz_floori(box.max_x); ++x) {
-                BlockId id = y < 0 ? BLOCK_BEDROCK : world_get_block(w, x, y, z);
+                BlockId id = y < 0 && w->dimension != DIM_END ? BLOCK_BEDROCK : world_get_block(w, x, y, z);
                 if (!block_is_solid(id)) continue;
                 AABB b = world_block_bounds(w, id, x, y, z);
                 if (!aabb_intersects(box, b)) continue;

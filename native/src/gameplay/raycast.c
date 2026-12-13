@@ -388,7 +388,8 @@ void gameplay_update_interaction(GameState *gs, float dt) {
         !p->sneaking && !in->down[ACT_L2] && p->target.hit) {
         int x = p->target.bx, y = p->target.by, z = p->target.bz;
         BlockId id = p->target.block;
-        if (id == BLOCK_DOOR || id == BLOCK_BED || id == BLOCK_CHEST || id == BLOCK_CRAFTING_TABLE ||
+        if (id == BLOCK_NETHER_GATE || id == BLOCK_END_GATE ||
+            id == BLOCK_DOOR || id == BLOCK_BED || id == BLOCK_CHEST || id == BLOCK_CRAFTING_TABLE ||
             id == BLOCK_FURNACE || id == BLOCK_FURNACE_LIT || id == BLOCK_TNT) {
             p->bow_charge = p->eat_timer = p->break_progress = 0.0f;
             p->breaking = false;
@@ -424,6 +425,11 @@ void gameplay_update_interaction(GameState *gs, float dt) {
 
     if ((attack_pressed || attack_held) && p->target.hit) {
         int32_t bx = p->target.bx, by = p->target.by, bz = p->target.bz;
+        if (gs->world->dimension != DIM_OVERWORLD && bx == 8 && bz == 5 &&
+            (by == 70 || by == 71)) {
+            ui_show_toast(&gs->ui, "Return gate protected", 1.f);
+            return;
+        }
         if (gs->mode == GAMEMODE_CREATIVE) {
             if (attack_pressed || p->place_cooldown <= 0.0f) {
                 break_block_at(gs, bx, by, bz, p->target.block, held_id);

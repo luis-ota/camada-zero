@@ -46,6 +46,28 @@ static void mob_drop_loot(GameState *gs, const Mob *m) {
     float dz = m->z;
 
     switch (m->type) {
+        case MOB_SLAGBACK:
+            dropped_items_spawn(gs, dx, dy, dz, (ItemStack){ITEM_COAL, 2, 0});
+            break;
+        case MOB_CINDER_POD:
+            dropped_items_spawn(gs, dx, dy, dz, (ItemStack){(ItemId)BLOCK_GLOWSTONE, 1, 0});
+            break;
+        case MOB_SHARD_ORRERY: {
+            if (gs->end_defeated) break;
+            gs->end_defeated = true;
+            ItemId core = (ItemId)BLOCK_STAR_CORE;
+            Player *p = &gs->player;
+            bool granted = inventory_add_item(&p->inv, core, 1, 0);
+            if (!granted)
+                dropped_items_spawn(gs, p->x, p->y + 0.5f, p->z, (ItemStack){core, 1, 0});
+            for (int i = 0; i < MAX_PROJECTILES; ++i)
+                if (!gs->projectiles[i].from_player) gs->projectiles[i].active = false;
+            particles_spawn_burst(gs->particles, dx, dy + 1.0f, dz, 70, 255, 240, 32);
+            audio_play(SFX_LEVEL_UP, gs->settings.sfx_volume);
+            ui_show_toast(&gs->ui, granted ? "Shard Orrery defeated! Star Core acquired."
+                                          : "Shard Orrery defeated! Star Core at your feet.", 5.0f);
+            break;
+        }
         case MOB_PIG: {
             int n = combat_rand_range(1, 2);
             dropped_items_spawn(gs, dx, dy, dz, (ItemStack){ITEM_RAW_PORK, (uint8_t)n, 0});
@@ -119,11 +141,18 @@ void combat_damage_mob(GameState *gs, int mob_idx, float damage, float kb_x, flo
     if (m->hurt_timer > 0.25f) return;
 
     m->health -= damage;
+    if (m->type == MOB_SHARD_ORRERY) gs->guardian_health = fmaxf(0, m->health);
     m->hurt_timer = 0.45f;
-    m->vx += kb_x;
-    m->vy += kb_y;
-    m->vz += kb_z;
-    if (kb_y > 0.5f) m->on_ground = false;
+    if (m->type != MOB_SHARD_ORRERY) {
+        m->vx += kb_x;
+        m->vy += kb_y;
+        m->vz += kb_z;
+        if (kb_y > 0.5f) m->on_ground = false;
+    } else if (m->health > 0 && m->health <= m->max_health * 0.5f &&
+               m->health + damage > m->max_health * 0.5f) {
+        particles_spawn_burst(gs->particles, m->x, m->y + 1.5f, m->z, 255, 92, 180, 18);
+        ui_show_toast(&gs->ui, "Shard Orrery fractures! Watch for wider volleys.", 2.5f);
+    }
 
     audio_play(SFX_HURT, gs->settings.sfx_volume * 0.75f);
     particles_spawn_burst(gs->particles, m->x, m->y + m->height * 0.5f, m->z, 220, 40, 40, 8);
@@ -208,7 +237,8 @@ void combat_fire_arrow(GameState *gs, bool from_player, Vec3 origin, Vec3 dir, f
             pr->vy = ndir.y * speed;
             pr->vz = ndir.z * speed;
             pr->damage = damage;
-            pr->life = 60.0f;
+            bool shard = !from_player && gs->world && gs->world->dimension != DIM_OVERWORLD;
+            pr->life = shard ? 1.6f : 60.0f;
             pr->stuck = false;
             audio_play(SFX_BOW, gs->settings.sfx_volume * 0.7f);
             return;
@@ -272,7 +302,8 @@ void combat_explode(GameState *gs, float x, float y, float z, float radius, floa
                 int32_t bx = cx + dx;
                 int32_t bz = cz + dz;
                 BlockId b = world_get_block(w, bx, by, bz);
-                if (b == BLOCK_AIR || b == BLOCK_BEDROCK || b == BLOCK_OBSIDIAN || block_is_fluid(b)) {
+                if (b == BLOCK_NETHER_GATE || b == BLOCK_END_GATE ||
+                    b == BLOCK_AIR || b == BLOCK_BEDROCK || b == BLOCK_OBSIDIAN || block_is_fluid(b)) {
                     continue;
                 }
                 remove_destroyed_block(gs, bx, by, bz, b);
@@ -364,6 +395,11 @@ void projectiles_update(GameState *gs, float dt) {
 
         if (wall.hit) {
             Vec3 hp = vec3_add(old_pos, vec3_scale(seg_dir, wall.dist + 0.001f));
+            if (!pr->from_player && w->dimension != DIM_OVERWORLD) {
+                pr->active = false;
+                particles_spawn_burst(gs->particles, hp.x, hp.y, hp.z, 255, 220, 150, 3);
+                continue;
+            }
             pr->x = hp.x;
             pr->y = hp.y;
             pr->z = hp.z;

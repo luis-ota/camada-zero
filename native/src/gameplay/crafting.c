@@ -104,7 +104,14 @@ static const CraftingRecipe g_recipes[] = {
     {"Door (Birch)",     (ItemId)BLOCK_DOOR,           3, true,  1, {{(ItemId)BLOCK_BIRCH_PLANKS, 6}}},
     {"Door (Spruce)",    (ItemId)BLOCK_DOOR,           3, true,  1, {{(ItemId)BLOCK_SPRUCE_PLANKS, 6}}},
     {"Bed (Birch)",      (ItemId)BLOCK_BED,            1, true,  2, {{(ItemId)BLOCK_WOOL_WHITE, 3}, {(ItemId)BLOCK_BIRCH_PLANKS, 3}}},
-    {"Bed (Spruce)",     (ItemId)BLOCK_BED,            1, true,  2, {{(ItemId)BLOCK_WOOL_WHITE, 3}, {(ItemId)BLOCK_SPRUCE_PLANKS, 3}}}
+    {"Bed (Spruce)",     (ItemId)BLOCK_BED,            1, true,  2, {{(ItemId)BLOCK_WOOL_WHITE, 3}, {(ItemId)BLOCK_SPRUCE_PLANKS, 3}}},
+
+    /* Realm travel, masonry and lighting */
+    {"Nether Gate",      (ItemId)BLOCK_NETHER_GATE,    1, true,  3, {{(ItemId)BLOCK_COBBLESTONE, 6}, {ITEM_REDSTONE, 2}, {ITEM_IRON_INGOT, 1}}},
+    {"End Gate",         (ItemId)BLOCK_END_GATE,       1, true,  3, {{(ItemId)BLOCK_EMBER_ORE, 4}, {(ItemId)BLOCK_CINDERSTONE, 4}, {ITEM_REDSTONE, 1}}},
+    {"Void Brick",       (ItemId)BLOCK_VOID_BRICK,     4, false, 2, {{(ItemId)BLOCK_CINDERSTONE, 2}, {(ItemId)BLOCK_ENDSTONE, 2}}},
+    {"Glow Crystal",     (ItemId)BLOCK_GLOW_CRYSTAL,   4, true,  2, {{(ItemId)BLOCK_GLASS, 4}, {(ItemId)BLOCK_EMBER_ORE, 1}}},
+    {"Crystal Torches",  (ItemId)BLOCK_TORCH,          8, false, 2, {{(ItemId)BLOCK_GLOW_CRYSTAL, 1}, {ITEM_STICK, 2}}}
 };
 
 static const int g_recipe_count = (int)(sizeof(g_recipes) / sizeof(g_recipes[0]));

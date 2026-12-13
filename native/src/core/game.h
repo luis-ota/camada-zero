@@ -16,6 +16,12 @@ typedef struct GameState {
     GameSettings settings;
 
     World *world;
+    bool end_defeated;
+    float guardian_health;
+    bool travel_pending;
+    Dimension destination;
+    Vec3 return_point;
+    DroppedItem stored_drops[DIM_COUNT][MAX_DROPPED_ITEMS];
     Renderer *renderer;
     Player player;
     InputState input;
@@ -51,6 +57,7 @@ typedef struct GameState {
 void game_start_new_world(GameState *gs, uint32_t seed, GameMode mode, Difficulty diff);
 bool game_load_existing_world(GameState *gs);
 bool game_save_world(GameState *gs);
+bool game_commit_travel(GameState *gs);
 void game_return_to_title(GameState *gs, bool save_first);
 
 #endif /* CZ_CORE_GAME_H */

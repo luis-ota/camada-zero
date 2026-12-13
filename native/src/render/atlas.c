@@ -189,6 +189,69 @@ static void paint_wool(uint8_t *rgba, int tile, uint32_t seed, int r, int g, int
     }
 }
 
+static void paint_realm_blocks(uint8_t *rgba) {
+    /* Fractured basalt, porous ivory stone, prismatic glass and violet masonry. */
+    for (int y = 0; y < 16; y++) for (int x = 0; x < 16; x++) {
+        uint32_t h = px_hash((uint32_t)x, (uint32_t)y, 176);
+        int grain = (int)(h % 13) - 6;
+        int seam = (x + y / 2 + (y / 4) * 2) % 8;
+        int ash = grain + (seam == 0 ? -32 : seam == 1 ? 19 : (int)((h >> 8) % 23) - 11);
+        set_px(rgba, 176, x, y, clamp_u8(107 + ash), clamp_u8(43 + ash / 2), clamp_u8(51 + ash / 2), 255);
+        set_px(rgba, 180, x, y, clamp_u8(107 + ash), clamp_u8(43 + ash / 2), clamp_u8(51 + ash / 2), 255);
+
+        uint32_t pore = px_hash((uint32_t)(x / 2), (uint32_t)(y / 2), 177);
+        int chalk = grain + (pore % 6 == 0 ? (y % 2 ? 15 : -40) : (int)(pore % 19) - 9);
+        set_px(rgba, 177, x, y, clamp_u8(224 + chalk), clamp_u8(220 + chalk), clamp_u8(171 + chalk), 255);
+
+        int u = (x + y) % 8, v = (x + 16 - y) % 8;
+        int facet = (u == 0 || v == 0) ? 94 : (u < v ? 32 : -28);
+        set_px(rgba, 178, x, y, clamp_u8(93 + facet), clamp_u8(205 + facet), clamp_u8(239 + facet / 2), 255);
+
+        int bx = (x + (y / 4) * 4) % 8, by = y % 4;
+        int bevel = (bx == 0 || by == 0) ? -32 : (bx == 1 || by == 1) ? 26 : grain;
+        set_px(rgba, 179, x, y, clamp_u8(48 + bevel), clamp_u8(34 + bevel), clamp_u8(79 + bevel * 2), 255);
+    }
+
+    /* Hot inclusions in the same rock as the surrounding cinderstone. */
+    static const int sparks[][2] = {{3, 3}, {11, 5}, {6, 9}, {12, 13}, {2, 12}};
+    for (size_t i = 0; i < sizeof(sparks) / sizeof(sparks[0]); i++) {
+        int x = sparks[i][0], y = sparks[i][1];
+        set_px(rgba, 180, x + 1, y - 2, 255, 96, 22, 255);
+        set_px(rgba, 180, x, y - 1, 255, 187, 40, 255);
+        set_px(rgba, 180, x + 1, y - 1, 233, 65, 17, 255);
+        set_px(rgba, 180, x - 1, y, 255, 136, 24, 255);
+        set_px(rgba, 180, x, y, 255, 250, 151, 255);
+        set_px(rgba, 180, x, y + 1, 238, 65, 19, 255);
+    }
+
+    /* A round fire well, a diamond rift and a four-pointed trophy star. */
+    for (int y = 0; y < 16; y++) for (int x = 0; x < 16; x++) {
+        int dx = x < 8 ? 7 - x : x - 8, dy = y < 8 ? 7 - y : y - 8;
+        int radius = dx * dx + dy * dy;
+        int diamond = dx + dy;
+        bool stud = dx == 6 && dy == 6;
+        bool mote = px_hash((uint32_t)x, (uint32_t)y, 181) % 17 == 0;
+        if (stud || (radius >= 22 && radius <= 32))
+            set_px(rgba, 181, x, y, 255, 220, 98, 255);
+        else if (radius < 42) {
+            int heat = radius * 5 + (mote ? 70 : 0);
+            set_px(rgba, 181, x, y, clamp_u8(62 + heat), clamp_u8(9 + heat / 3), 35, 255);
+        } else set_px(rgba, 181, x, y, 46, 23, 37, 255);
+
+        if (stud || diamond == 6) set_px(rgba, 182, x, y, 129, 255, 218, 255);
+        else if (diamond == 5 || diamond == 7) set_px(rgba, 182, x, y, 24, 143, 154, 255);
+        else if (diamond < 5 && mote) set_px(rgba, 182, x, y, 216, 161, 255, 255);
+        else set_px(rgba, 182, x, y, 30, 16, diamond < 5 ? 78 : 42, 255);
+
+        int ray = diamond + 2 * (dx < dy ? dx : dy);
+        if (ray <= 4) set_px(rgba, 183, x, y, 255, 255, 226, 255);
+        else if (ray <= 6) set_px(rgba, 183, x, y, 255, 191, 46, 255);
+        else if (radius < 22) set_px(rgba, 183, x, y, 219, 79, 119, 255);
+        else if (mote) set_px(rgba, 183, x, y, 164, 192, 255, 255);
+        else set_px(rgba, 183, x, y, 42, 30, 89, 255);
+    }
+}
+
 /* ==================== Shared Tool & Armor Sprite Tables ==================== */
 
 static void paint_tool_icon(uint8_t *rgba, int tile, int kind, uint8_t hr, uint8_t hg, uint8_t hb) {
@@ -710,4 +773,7 @@ void atlas_generate_rgba(uint8_t *out_rgba) {
     for (int t = 0; t < 4; t++)
         for (int s = 0; s < 4; s++)
             paint_armor_icon(out_rgba, 160 + t * 4 + s, s, armor_rgb[t][0], armor_rgb[t][1], armor_rgb[t][2]);
+
+    /* 176..183: Realm blocks and their inventory icons */
+    paint_realm_blocks(out_rgba);
 }

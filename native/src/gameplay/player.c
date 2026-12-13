@@ -343,6 +343,11 @@ void player_update(GameState *gs, float dt) {
         }
     }
 
+    if (gs->mode == GAMEMODE_CREATIVE && p->y < -16.f) {
+        p->y = 85.f;
+        p->vy = p->fall_distance = 0;
+        p->flying = true;
+    }
     /* Axis-separated collision */
     float dx = p->vx * dt;
     float dy = p->vy * dt;

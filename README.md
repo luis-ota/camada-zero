@@ -52,6 +52,15 @@ Every texture, UI glyph, and sound effect is generated procedurally in C at runt
 
 **Saves:** The game keeps one Continue slot per save directory. Use `--save-dir PATH` for independent worlds. The game reads earlier player saves, preserves dropped items on reload, and stores settings in `settings.cfg` on exit. `--autodemo` runs without saving the demo world.
 
+### Nether and The End
+
+1. At a crafting table, combine **6 Cobblestone, 2 Redstone Dust and 1 Iron Ingot** to make a Nether Gate. Place the block in the Overworld, then aim at it and tap L1 (right click). A gate is a single block, not a frame.
+2. Take an iron pickaxe or better. In the Nether, look west of the arrival pad for an exposed Ember Ore seam. Collect **4 Ember Ore and 4 Cinderstone**. Slagbacks charge and Cinder Pods attack at range. Use the gate at `(8, 71, 5)` to go home.
+3. Combine those materials and **1 Redstone Dust** at a crafting table. Place and activate the End Gate in the Overworld.
+4. In The End, watch the Shard Orrery's health bar. Back away from the pulse, dodge the volley, then strike during recovery. In Survival the return gate unlocks after victory. Collect the Star Core at your feet if your inventory was full. In Creative you may leave at any time.
+
+Beds set your spawn only in the Overworld. Death returns you there; dropped items stay in their own dimension. Continue restores the current dimension and guardian health. Each dimension has independent terrain per seed. Keep a backup before opening a save in a newer build: older builds cannot read the expanded player record.
+
 ### Desktop / Browser (Keyboard & Mouse)
 
 | Input | Action |
@@ -99,6 +108,10 @@ For frame-rate comparisons, run `./camada-zero-r36s --autodemo` on the handheld.
 Use `--explore-bench` for a 120-second Creative flyover across 960 blocks eastward with lateral turns. It generates terrain without reading or writing world saves. The log reports four 30-second windows, overall frame times, frames that installed chunks, and frames that crossed chunk boundaries. These groups can overlap. Percentiles use millisecond ceilings (capped at 1000 ms); `over_33ms` counts frames longer than 1/30 second. Timings include buffer swaps, not physical display refreshes.
 
 Use `--storage-bench --save-dir PATH` to test the actual storage device. The game creates a fresh `storage-XXXXXX` subdirectory, prints its path and leaves it for inspection. It places 30 red wool blocks, saves at 30 and 60 seconds, reloads at the turnaround and verifies each block on the way back. A successful run reports `STORAGE edited=30 verified=30` and `EXPLORE_COMPLETE`. Checkpoint timings include synchronous writes; reload time includes rebuilding the initial terrain.
+
+`TRACE` lines report milliseconds on crossings and slow frames. `read`, `write`, `wait`, `light`, `gen` and `free` are parts of streaming; `bg` is the completed writer's elapsed time and overlaps gameplay. `relight` tracks block edits, `mesh` is included in `draw`, and `swap` measures presentation. Do not add overlapping times.
+
+`--realms-bench --save-dir PATH` creates another isolated save, enters both dimensions, reloads twice, uses automated melee attacks against the guardian and checks that exactly one Star Core travels home. The test supplies gates and a sword and keeps the player invulnerable. Look for `REALMS_COMPLETE`. The property suite tests crafting, gate selection, void physics, death and partially completed encounters separately.
 
 ### Browser (`unkernel` static `aarch64-linux-musl` + Vite)
 
