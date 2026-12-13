@@ -246,13 +246,13 @@ static void key_action(InputState *in, SDL_Keycode key, bool down) {
     static const SDL_Keycode bindings[ACT_COUNT][3] = {
         [ACT_A] = { SDLK_SPACE, SDLK_RETURN },
         [ACT_B] = { SDLK_LSHIFT, SDLK_RSHIFT, SDLK_BACKSPACE },
-        [ACT_X] = { SDLK_e, SDLK_q }, [ACT_Y] = { SDLK_r },
-        [ACT_R1] = { SDLK_x }, [ACT_L1] = { SDLK_c, SDLK_v },
+        [ACT_X] = { SDLK_TAB }, [ACT_Y] = { SDLK_y },
+        [ACT_R1] = { SDLK_x, SDLK_f }, [ACT_L1] = { SDLK_c, SDLK_r, SDLK_v },
         [ACT_L2] = { SDLK_LCTRL, SDLK_RCTRL }, [ACT_R2] = { SDLK_z },
         [ACT_UP] = { SDLK_UP }, [ACT_DOWN] = { SDLK_DOWN },
-        [ACT_LEFT] = { SDLK_LEFT, SDLK_LEFTBRACKET },
-        [ACT_RIGHT] = { SDLK_RIGHT, SDLK_RIGHTBRACKET },
-        [ACT_START] = { SDLK_ESCAPE }, [ACT_SELECT] = { SDLK_F3, SDLK_TAB },
+        [ACT_LEFT] = { SDLK_LEFT, SDLK_LEFTBRACKET, SDLK_q },
+        [ACT_RIGHT] = { SDLK_RIGHT, SDLK_RIGHTBRACKET, SDLK_e },
+        [ACT_START] = { SDLK_ESCAPE }, [ACT_SELECT] = { SDLK_F3 },
         [ACT_L3] = { SDLK_F5 }, [ACT_R3] = { SDLK_F6 }
     };
     for (int act = 0; act < ACT_COUNT; act++) {

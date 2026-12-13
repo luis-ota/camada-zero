@@ -1,9 +1,12 @@
+#define _POSIX_C_SOURCE 200809L
 #include "core/game.h"
 #include "core/ui_input_audio_api.h"
 #include <stdio.h>
 #include <string.h>
 #include <math.h>
 #include <unistd.h>
+#include <stdlib.h>
+#include <time.h>
 
 static int g_demo_frames = 0;
 static float g_demo_min_fps = 9999.0f;
@@ -15,7 +18,10 @@ static bool g_night_set = false;
 static bool g_hotbar_switched = false;
 static bool g_torch_placed = false;
 static bool explore;
-static uint32_t installed;
+static bool storage;
+static int edited, verified, checkpoint;
+static IVec3 markers[30];
+static uint32_t installed, before_reload;
 static int last_cx, last_cz;
 static float start_x, start_z;
 
@@ -26,6 +32,41 @@ typedef struct {
 } FrameStats;
 
 static FrameStats total, loading, crossing, window;
+
+static double clock_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1000. + ts.tv_nsec * 1e-6;
+}
+
+static bool storage_step(GameState *gs, double seconds) {
+    /* One distinct edit per eastbound chunk. Validate in reverse order,
+       including terrain evicted well before the checkpoint. */
+    if (edited < 30 && seconds >= edited * 2 + .5) {
+        IVec3 pos = {cz_floori(gs->player.x), 115, cz_floori(gs->player.z)};
+        world_set_block(gs->world, pos.x, pos.y, pos.z, BLOCK_WOOL_RED, 0);
+        if (world_get_block(gs->world, pos.x, pos.y, pos.z) != BLOCK_WOOL_RED) return false;
+        markers[edited++] = pos;
+    }
+    if (checkpoint < 2 && seconds >= 30 * (checkpoint + 1)) {
+        double start = clock_ms();
+        if (!game_save_world(gs)) return false;
+        double saved = clock_ms();
+        checkpoint++;
+        if (checkpoint == 2) {
+            before_reload = gs->world->chunks_installed;
+            if (!game_load_existing_world(gs)) return false;
+        }
+        fprintf(stderr, "STORAGE checkpoint=%d edits=%d save_ms=%.2f reload_ms=%.2f\n",
+                checkpoint, edited, saved - start, clock_ms() - saved);
+    }
+    while (verified < edited && seconds >= 120. - ((edited - verified - 1) * 2 + .5)) {
+        IVec3 pos = markers[edited - verified - 1];
+        if (world_get_block(gs->world, pos.x, pos.y, pos.z) != BLOCK_WOOL_RED) return false;
+        verified++;
+    }
+    return true;
+}
 
 static void record_frame(FrameStats *stats, float dt) {
     float ms = dt * 1000.f;
@@ -59,18 +100,30 @@ static void explore_update(GameState *gs, float dt) {
     if (g_demo_frames++ > 0) {
         record_frame(&total, dt);
         record_frame(&window, dt);
-        if (w->chunks_installed != installed) record_frame(&loading, dt);
+        if (before_reload + w->chunks_installed != installed) record_frame(&loading, dt);
         if (w->center_cx != last_cx || w->center_cz != last_cz) record_frame(&crossing, dt);
     }
     last_cx = w->center_cx;
     last_cz = w->center_cz;
-    installed = w->chunks_installed;
+    installed = before_reload + w->chunks_installed;
+    if (storage) {
+        if (!storage_step(gs, total.seconds)) {
+            fprintf(stderr, "STORAGE_FAILED edited=%d verified=%d\n", edited, verified);
+            gs->benchmark_failed = true;
+            gs->running = false;
+            return;
+        }
+    }
     if (total.seconds >= (gs->autodemo_phase + 1) * 30) {
         report("window", &window);
         window = (FrameStats){0};
         gs->autodemo_phase++;
     }
     if (total.seconds >= gs->autodemo_duration) {
+        if (storage) {
+            fprintf(stderr, "STORAGE edited=%d verified=%d\n", edited, verified);
+            gs->benchmark_failed = edited != 30 || verified != edited;
+        }
         report("all", &total);
         report("chunk_install", &loading);
         report("boundary", &crossing);
@@ -80,10 +133,13 @@ static void explore_update(GameState *gs, float dt) {
         return;
     }
     float t = (float)total.seconds;
+    bool returning = storage && t >= 60.f;
+    if (returning) t = 120.f - t;
     gs->player.x = start_x + 8.f * t;
     gs->player.z = start_z + 16.f * sinf(t * .24f);
     gs->player.y = 82.f + 4.f * sinf(t * .35f);
     gs->player.yaw = (float)M_PI / 2 + .48f * cosf(t * .24f);
+    if (returning) gs->player.yaw += (float)M_PI;
     gs->player.pitch = -.55f;
     gs->player.flying = true;
     gs->input = (InputState){0};
@@ -103,8 +159,12 @@ static void press_action(InputState *in, GameAction act) {
 void autodemo_init(GameState *gs, int argc, char **argv) {
     if (!gs) return;
     bool trigger = file_exists("/tmp/camada_zero_autodemo") || file_exists("./autodemo.flag");
-    explore = false;
+    storage = explore = false;
     for (int i = 1; i < argc; i++) {
+        if (argv[i] && strcmp(argv[i], "--storage-bench") == 0) {
+            trigger = explore = storage = true;
+            break;
+        }
         if (argv[i] && strcmp(argv[i], "--explore-bench") == 0) {
             trigger = explore = true;
             break;
@@ -133,12 +193,28 @@ void autodemo_init(GameState *gs, int argc, char **argv) {
     fprintf(stderr, "AUTODEMO_START duration=%.1fs\n", gs->autodemo_duration);
     fflush(stderr);
 
+    if (storage) {
+        char path[sizeof(gs->save_dir)];
+        int n = snprintf(path, sizeof(path), "%s/storage-XXXXXX", gs->save_dir);
+        if (n < 0 || (size_t)n >= sizeof(path) || !mkdtemp(path)) {
+            fprintf(stderr, "STORAGE_FAILED cannot create isolated directory\n");
+            gs->benchmark_failed = true;
+            gs->running = false;
+            return;
+        }
+        strcpy(gs->save_dir, path);
+        fprintf(stderr, "STORAGE isolated_dir=%s\n", path);
+        edited = verified = checkpoint = 0;
+        gs->storage_benchmark = true;
+    }
     game_start_new_world(gs, 421337u, explore ? GAMEMODE_CREATIVE : GAMEMODE_SURVIVAL, DIFF_NORMAL);
     if (!gs->world) {
+        gs->benchmark_failed = true;
         gs->running = false;
         return;
     }
     if (explore) {
+        before_reload = 0;
         total = loading = crossing = window = (FrameStats){0};
         start_x = gs->player.x;
         start_z = gs->player.z;

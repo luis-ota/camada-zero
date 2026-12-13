@@ -189,7 +189,7 @@ int main(int argc, char **argv) {
 
             /* Autosave every 60 seconds */
             gs->autosave_timer += dt;
-            if (gs->autosave_timer >= 60.0f) {
+            if (!demo && gs->autosave_timer >= 60.0f) {
                 gs->autosave_timer = 0.0f;
                 game_save_world(gs);
             }
@@ -215,6 +215,7 @@ int main(int argc, char **argv) {
     if (!demo && memcmp(&initial_settings, &gs->settings, sizeof(initial_settings))) save_settings(gs);
     bool failed = !demo && gs->world && !game_save_world(gs);
     if (failed) fprintf(stderr, "Could not save world on exit\n");
+    failed |= gs->benchmark_failed;
     game_return_to_title(gs, false);
     renderer_destroy(gs->renderer);
     input_shutdown();

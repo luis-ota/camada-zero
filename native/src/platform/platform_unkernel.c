@@ -169,6 +169,12 @@ void platform_sleep_ms(uint32_t ms) {
 
 static int g_ev_fds[MAX_EVDEV_FDS];
 static int g_ev_count = 0;
+#ifdef CZ_INPUT_TEST
+void test_input_fd(int fd) {
+    g_ev_count = 1;
+    g_ev_fds[0] = fd;
+}
+#endif
 static bool g_key_down[KEY_MAX];
 static float g_mouse_rx = 0.0f;
 static float g_mouse_ry = 0.0f;
@@ -219,11 +225,13 @@ void input_shutdown(void) {
     g_ev_count = 0;
 }
 
+static void sync_keys(InputState *in);
+
 void input_poll(InputState *in, bool *out_quit) {
     if (out_quit) *out_quit = false;
 
-    bool prev_down[ACT_COUNT];
-    memcpy(prev_down, in->down, sizeof(prev_down));
+    memset(in->pressed, 0, sizeof(in->pressed));
+    memset(in->released, 0, sizeof(in->released));
 
     g_mouse_rx = 0.0f;
     g_mouse_ry = 0.0f;
@@ -240,6 +248,7 @@ void input_poll(InputState *in, bool *out_quit) {
         while (read(g_ev_fds[i], &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
             if (ev.type == EV_KEY && ev.code < KEY_MAX) {
                 g_key_down[ev.code] = (ev.value != 0);
+                sync_keys(in);
                 if (ev.value == 1) {
                     char buf[48];
                     snprintf(buf, sizeof(buf), "KEY %u", (unsigned)ev.code);
@@ -248,7 +257,7 @@ void input_poll(InputState *in, bool *out_quit) {
             } else if (ev.type == EV_REL) {
                 if (ev.code == REL_X) g_mouse_rx += (float)ev.value * 0.22f;
                 else if (ev.code == REL_Y) g_mouse_ry += (float)ev.value * 0.22f;
-                else if (ev.code == REL_WHEEL) g_wheel_dir += (ev.value > 0 ? -1 : 1);
+                else if (ev.code == REL_WHEEL && ev.value) g_wheel_dir += (ev.value > 0 ? -1 : 1);
             } else if (ev.type == EV_ABS) {
                 if (ev.code == ABS_X) {
                     if (g_abs_last_x >= 0) g_mouse_rx += (float)(ev.value - g_abs_last_x) * 0.04f;
@@ -261,44 +270,40 @@ void input_poll(InputState *in, bool *out_quit) {
         }
     }
 
+    sync_keys(in);
+    if (g_wheel_dir) in->pressed[g_wheel_dir < 0 ? ACT_LEFT : ACT_RIGHT] = true;
+    in->lx = (float)g_key_down[KEY_D] - g_key_down[KEY_A];
+    in->ly = (float)g_key_down[KEY_S] - g_key_down[KEY_W];
+    in->rx = cz_clampf(g_mouse_rx + g_key_down[KEY_L] - g_key_down[KEY_J], -8.f, 8.f);
+    in->ry = cz_clampf(g_mouse_ry + g_key_down[KEY_K] - g_key_down[KEY_I], -8.f, 8.f);
+}
+
+/* Capture both edges even when a tap fits between two frames. */
+static void sync_keys(InputState *in) {
+    bool prev_down[ACT_COUNT];
+    memcpy(prev_down, in->down, sizeof(prev_down));
     in->down[ACT_A]      = g_key_down[KEY_SPACE] || g_key_down[KEY_ENTER];
     in->down[ACT_B]      = g_key_down[KEY_LEFTSHIFT] || g_key_down[KEY_RIGHTSHIFT] || g_key_down[KEY_BACKSPACE];
-    in->down[ACT_X]      = g_key_down[KEY_Q] || (g_wheel_dir < 0);
-    in->down[ACT_Y]      = g_key_down[KEY_E] || (g_wheel_dir > 0);
-    in->down[ACT_L1]     = g_key_down[KEY_C] || g_key_down[KEY_R] || g_key_down[BTN_RIGHT];
+    in->down[ACT_X]      = g_key_down[KEY_TAB];
+    in->down[ACT_Y]      = g_key_down[KEY_Y];
+    in->down[ACT_L1]     = g_key_down[KEY_C] || g_key_down[KEY_R] || g_key_down[KEY_V] || g_key_down[BTN_RIGHT];
     in->down[ACT_R1]     = g_key_down[KEY_X] || g_key_down[KEY_F] || g_key_down[BTN_LEFT];
     in->down[ACT_L2]     = g_key_down[KEY_LEFTCTRL] || g_key_down[KEY_RIGHTCTRL];
-    in->down[ACT_R2]     = g_key_down[KEY_V];
+    in->down[ACT_R2]     = g_key_down[KEY_Z];
     in->down[ACT_UP]     = g_key_down[KEY_UP];
     in->down[ACT_DOWN]   = g_key_down[KEY_DOWN];
-    in->down[ACT_LEFT]   = g_key_down[KEY_LEFT];
-    in->down[ACT_RIGHT]  = g_key_down[KEY_RIGHT];
-    in->down[ACT_SELECT] = g_key_down[KEY_TAB];
+    in->down[ACT_LEFT]   = g_key_down[KEY_LEFT] || g_key_down[KEY_Q] || g_key_down[KEY_LEFTBRACE] || g_wheel_dir < 0;
+    in->down[ACT_RIGHT]  = g_key_down[KEY_RIGHT] || g_key_down[KEY_E] || g_key_down[KEY_RIGHTBRACE] || g_wheel_dir > 0;
+    in->down[ACT_SELECT] = g_key_down[KEY_F3];
     in->down[ACT_START]  = g_key_down[KEY_ESC];
-    in->down[ACT_L3]     = g_key_down[KEY_H];
-    in->down[ACT_R3]     = false;
+    in->down[ACT_L3]     = g_key_down[KEY_F5];
+    in->down[ACT_R3]     = g_key_down[KEY_F6];
 
     for (int i = 0; i < ACT_COUNT; i++) {
-        in->pressed[i]  = in->down[i] && !prev_down[i];
-        in->released[i] = !in->down[i] && prev_down[i];
+        in->pressed[i]  |= in->down[i] && !prev_down[i];
+        in->released[i] |= !in->down[i] && prev_down[i];
     }
 
-    float lx = 0.0f, ly = 0.0f;
-    if (g_key_down[KEY_A]) lx -= 1.0f;
-    if (g_key_down[KEY_D]) lx += 1.0f;
-    if (g_key_down[KEY_W]) ly -= 1.0f;
-    if (g_key_down[KEY_S]) ly += 1.0f;
-
-    float rx = g_mouse_rx, ry = g_mouse_ry;
-    if (g_key_down[KEY_J]) rx -= 1.0f;
-    if (g_key_down[KEY_L]) rx += 1.0f;
-    if (g_key_down[KEY_I]) ry -= 1.0f;
-    if (g_key_down[KEY_K]) ry += 1.0f;
-
-    in->lx = cz_clampf(lx, -1.0f, 1.0f);
-    in->ly = cz_clampf(ly, -1.0f, 1.0f);
-    in->rx = cz_clampf(rx, -8.0f, 8.0f);
-    in->ry = cz_clampf(ry, -8.0f, 8.0f);
 }
 
 /* =========================================================================

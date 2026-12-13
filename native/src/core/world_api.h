@@ -76,6 +76,7 @@ struct World {
     int32_t center_cz;
     int32_t load_radius;
     uint32_t chunks_installed;
+    struct Writeback *writeback;
 
     Chunk *chunks[WORLD_MAX_CHUNKS];
     BlockEntity block_entities[MAX_BLOCK_ENTITIES];
@@ -147,6 +148,10 @@ bool world_load_meta(const char *save_dir, uint32_t *out_seed, float *out_time, 
                      void *out_player_state, size_t player_state_size);
 /* Only WORLD_CHUNK_MISSING permits procedural generation. */
 WorldChunkLoadResult world_try_load_chunk_disk(World *w, Chunk *c);
+/* Valid for one streaming pass after all outgoing chunks have been saved. */
+bool world_resolve_chunk_layout(const World *w, bool *flat);
+void world_finish_writeback(World *w);
+WorldChunkLoadResult world_read_chunk_layout(World *w, Chunk *c, bool flat);
 bool world_load_chunk_disk(World *w, Chunk *c);
 bool world_has_save(const char *save_dir);
 

@@ -65,6 +65,8 @@ Every texture, UI glyph, and sound effect is generated procedurally in C at runt
 | `Right Click` / `C` / `R` | Place / Use |
 | `Q` / `E` or Scroll | Previous / Next hotbar slot |
 | `Tab` | Inventory / Crafting |
+| `Y` | Quick transfer in a chest or furnace |
+| `F3` | Toggle FPS telemetry |
 | `Esc` | Pause |
 
 ## Building from Source
@@ -95,6 +97,8 @@ On ArkOS systems with both the legacy Wayland and newer GBM Mali libraries, laun
 For frame-rate comparisons, run `./camada-zero-r36s --autodemo` on the handheld. The 15-second route reports elapsed-time FPS. Compare the same render distance and world resolution; the HUD remains at 640×480 at all scales. `make test` runs simulation and property checks on a Linux host; `make bench` measures CPU and file I/O, not GPU frame rate.
 
 Use `--explore-bench` for a 120-second Creative flyover across 960 blocks eastward with lateral turns. It generates terrain without reading or writing world saves. The log reports four 30-second windows, overall frame times, frames that installed chunks, and frames that crossed chunk boundaries. These groups can overlap. Percentiles use millisecond ceilings (capped at 1000 ms); `over_33ms` counts frames longer than 1/30 second. Timings include buffer swaps, not physical display refreshes.
+
+Use `--storage-bench --save-dir PATH` to test the actual storage device. The game creates a fresh `storage-XXXXXX` subdirectory, prints its path and leaves it for inspection. It places 30 red wool blocks, saves at 30 and 60 seconds, reloads at the turnaround and verifies each block on the way back. A successful run reports `STORAGE edited=30 verified=30` and `EXPLORE_COMPLETE`. Checkpoint timings include synchronous writes; reload time includes rebuilding the initial terrain.
 
 ### Browser (`unkernel` static `aarch64-linux-musl` + Vite)
 

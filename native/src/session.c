@@ -58,7 +58,7 @@ static void close_world(GameState *gs) {
 }
 
 void game_start_new_world(GameState *gs, uint32_t seed, GameMode mode, Difficulty diff) {
-    World *world = world_create(seed, gs->autodemo_active ? NULL : gs->save_dir);
+    World *world = world_create(seed, gs->autodemo_active && !gs->storage_benchmark ? NULL : gs->save_dir);
     if (!world) {
         ui_show_toast(&gs->ui, "Could not create world", 3.0f);
         return;

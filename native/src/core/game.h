@@ -38,6 +38,7 @@ typedef struct GameState {
 
     /* Autodemo state */
     bool autodemo_active;
+    bool storage_benchmark, benchmark_failed;
     float autodemo_timer;
     float autodemo_duration;
     int autodemo_phase;

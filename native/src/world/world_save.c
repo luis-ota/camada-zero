@@ -44,15 +44,21 @@ static FILE *begin_write(PendingFile *file) {
     } else if (errno != ENOENT) {
         return NULL;
     }
-    for (char *p = path + 1; *p; p++) {
-        if (*p != '/') continue;
-        *p = '\0';
-        bool ok = mkdir(path, 0755) == 0 || errno == EEXIST;
-        *p = '/';
-        if (!ok) return NULL;
-    }
+    /* The parent normally exists. Avoid walking the entire mount path on
+       every eviction, especially on removable FAT filesystems. */
     snprintf(file->temp, sizeof(file->temp), "%s.XXXXXX", path);
     int fd = mkstemp(file->temp);
+    if (fd < 0 && errno == ENOENT) {
+        for (char *p = path + 1; *p; p++) {
+            if (*p != '/') continue;
+            *p = '\0';
+            bool ok = mkdir(path, 0755) == 0 || errno == EEXIST;
+            *p = '/';
+            if (!ok) return NULL;
+        }
+        snprintf(file->temp, sizeof(file->temp), "%s.XXXXXX", path);
+        fd = mkstemp(file->temp);
+    }
     if (fd < 0) return NULL;
     FILE *f = fdopen(fd, "wb");
     if (!f) {
@@ -220,6 +226,7 @@ static bool stage_chunk(const World *w, const Chunk *c, bool flat, PendingFile *
 }
 
 bool world_save_chunk_disk(World *w, Chunk *c) {
+    if (w) world_finish_writeback(w);
     PendingFile file;
     bool flat;
     if (!w || !c || !w->save_dir[0] || !flat_chunk_owner(w, true, &flat) ||
@@ -281,10 +288,20 @@ static bool repair_doors(Chunk *c) {
     return changed;
 }
 
+bool world_resolve_chunk_layout(const World *w, bool *flat) {
+    return w && w->save_dir[0] && flat && flat_chunk_owner(w, false, flat);
+}
+
 WorldChunkLoadResult world_try_load_chunk_disk(World *w, Chunk *c) {
-    char path[SAVE_PATH_SIZE];
+    if (w) world_finish_writeback(w);
     bool flat;
-    if (!w || !c || !w->save_dir[0] || !flat_chunk_owner(w, false, &flat) ||
+    if (!world_resolve_chunk_layout(w, &flat)) return WORLD_CHUNK_ERROR;
+    return world_read_chunk_layout(w, c, flat);
+}
+
+WorldChunkLoadResult world_read_chunk_layout(World *w, Chunk *c, bool flat) {
+    char path[SAVE_PATH_SIZE];
+    if (!w || !c || !w->save_dir[0] ||
         !chunk_path(w, c, flat, path)) return WORLD_CHUNK_ERROR;
     FILE *f = fopen(path, "rb");
     if (!f) return errno == ENOENT ? WORLD_CHUNK_MISSING : WORLD_CHUNK_ERROR;
@@ -342,6 +359,7 @@ static bool valid_time(float time) {
 }
 
 bool world_save_all(World *w, const void *player_state, size_t player_state_size) {
+    if (w) world_finish_writeback(w);
     PendingFile meta;
     if (!w || !meta_path(w->save_dir, meta.path) || !valid_time(w->time_of_day) ||
         player_state_size > UINT32_MAX || (player_state_size && !player_state)) return false;

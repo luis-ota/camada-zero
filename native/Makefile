@@ -127,10 +127,20 @@ CORE_SIM_SRCS := \
 TEST_HEADERS := $(wildcard src/core/*.h src/mobs/*.h src/render/*.h)
 build/invariants_verify build/prop_tests build/bench build/software_doors: $(TEST_HEADERS) Makefile
 
-test: build/invariants_verify build/prop_tests build/software_doors
+test: build/invariants_verify build/prop_tests build/software_doors build/keys_sdl build/keys_evdev
 	./build/invariants_verify
 	./build/prop_tests
 	./build/software_doors
+	SDL_VIDEODRIVER=dummy ./build/keys_sdl
+	./build/keys_evdev
+
+build/keys_sdl build/keys_evdev: tests/keyboard.c $(TEST_HEADERS) Makefile
+	@mkdir -p build
+	$(CC) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
+
+build/keys_sdl: $(filter-out src/main.c,$(SRCS))
+build/keys_evdev: override CFLAGS += -DCZ_PLATFORM_UNKERNEL -DCZ_INPUT_TEST
+build/keys_evdev: $(filter-out src/main.c,$(UNKERNEL_SRCS))
 
 build/software_doors: tests/software_doors.c $(WORLD_SRCS) src/platform/software_render.c src/render/atlas.c
 	@mkdir -p build

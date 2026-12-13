@@ -16,6 +16,13 @@ typedef struct {
     unsigned epoch;
 } ChunkJob;
 
+typedef struct Writeback {
+    World snapshot;
+    Chunk chunk;
+    pthread_t thread;
+    bool saved;
+} Writeback;
+
 typedef struct {
     World pub; /* Must be first member */
 
@@ -154,8 +161,29 @@ World *world_create(uint32_t seed, const char *save_dir) {
     return &we->pub;
 }
 
+/* A single immutable copy keeps SD card sync off the rendering thread.
+   Join before another disk pass can read or replace the same file. */
+static void *write_chunk_copy(void *arg) {
+    Writeback *job = arg;
+    job->saved = world_save_chunk_disk(&job->snapshot, &job->chunk);
+    return NULL;
+}
+
+void world_finish_writeback(World *w) {
+    Writeback *job = w->writeback;
+    if (!job) return;
+    pthread_join(job->thread, NULL);
+    Chunk *c = world_get_chunk(w, job->chunk.cx, job->chunk.cz);
+    if (c && job->saved && !memcmp(c->blocks, job->chunk.blocks, sizeof(c->blocks)) &&
+        !memcmp(c->meta, job->chunk.meta, sizeof(c->meta)) &&
+        !memcmp(c->biomes, job->chunk.biomes, sizeof(c->biomes))) c->modified = false;
+    free(job);
+    w->writeback = NULL;
+}
+
 void world_destroy(World *w) {
     if (!w) return;
+    world_finish_writeback(w);
     WorldExt *we = (WorldExt *)w;
 
     if (we->worker_started) {
@@ -249,6 +277,36 @@ static bool belongs_to(const BlockEntity *be, const Chunk *c) {
            cz_div_floor(be->z, CHUNK_D) == c->cz;
 }
 
+static void preflush_chunk(World *w) {
+    if (!w->save_dir[0]) return;
+    Chunk *candidate = NULL;
+    int farthest = 0;
+    for (int i = 0; i < WORLD_MAX_CHUNKS; i++) {
+        Chunk *c = w->chunks[i];
+        if (!c || !c->modified) continue;
+        int distance = abs(c->cx - w->center_cx) + abs(c->cz - w->center_cz);
+        if (distance <= farthest) continue;
+        /* Live containers stay on the normal synchronous save path. */
+        bool occupied = false;
+        for (int j = 0; j < MAX_BLOCK_ENTITIES; j++) {
+            if (belongs_to(&w->block_entities[j], c)) { occupied = true; break; }
+        }
+        if (occupied) continue;
+        candidate = c;
+        farthest = distance;
+    }
+    if (!candidate) return;
+    Writeback *job = calloc(1, sizeof(*job));
+    if (!job) return;
+    job->snapshot.seed = w->seed;
+    memcpy(job->snapshot.save_dir, w->save_dir, sizeof(w->save_dir));
+    job->chunk = *candidate;
+    job->chunk.render_data = NULL;
+    if (pthread_create(&job->thread, NULL, write_chunk_copy, job) == 0)
+        w->writeback = job;
+    else free(job);
+}
+
 static bool evict_chunk(World *w, int slot) {
     Chunk *c = w->chunks[slot];
     if (w->save_dir[0] && world_chunk_needs_save(w, c) && !world_save_chunk_disk(w, c)) return false;
@@ -305,6 +363,7 @@ void world_update_streaming(World *w, float player_x, float player_z, int render
     we->streaming = true;
     bool retry = false;
     if (changed) {
+        world_finish_writeback(w);
         Chunk *removed[WORLD_MAX_CHUNKS];
         int removed_count = 0;
         for (int i = 0; i < WORLD_MAX_CHUNKS; i++) {
@@ -334,7 +393,10 @@ void world_update_streaming(World *w, float player_x, float player_z, int render
     /* Publish only after the main thread has finished probing saves (which own entities). */
     int jobs = 0;
     Chunk *scratch = NULL;
-    for (int ring = 0; ring <= r; ring++) {
+    bool flat = false;
+    bool readable = !w->save_dir[0] || world_resolve_chunk_layout(w, &flat);
+    if (!readable) retry = true;
+    for (int ring = 0; readable && ring <= r; ring++) {
         for (int dz = -ring; dz <= ring; dz++) {
             for (int dx = -ring; dx <= ring; dx++) {
                 if (abs(dx) != ring && abs(dz) != ring) continue;
@@ -347,7 +409,7 @@ void world_update_streaming(World *w, float player_x, float player_z, int render
                     scratch->cx = cx;
                     scratch->cz = cz;
                     WorldChunkLoadResult result = w->save_dir[0] ?
-                        world_try_load_chunk_disk(w, scratch) : WORLD_CHUNK_MISSING;
+                        world_read_chunk_layout(w, scratch, flat) : WORLD_CHUNK_MISSING;
                     if (result == WORLD_CHUNK_ERROR) {
                         free(scratch);
                         scratch = NULL;
@@ -374,6 +436,7 @@ void world_update_streaming(World *w, float player_x, float player_z, int render
     we->pend_tail = jobs;
     if (jobs) pthread_cond_signal(&we->cond);
     pthread_mutex_unlock(&we->mtx);
+    if (!retry) preflush_chunk(w);
 }
 
 Chunk *world_get_chunk(World *w, int32_t cx, int32_t cz) {

@@ -1083,10 +1083,15 @@ static void prop_session_resume(void) {
     gs.player.spawn_y = 110;
     wait_chunk_ready(gs.world, 0, 0);
     world_set_block(gs.world, 6, 109, 6, BLOCK_STONE, 0);
+    world_update_streaming(gs.world, 24, 8, 2);
+    PROP_ASSERT(gs.world->writeback, "Moving away schedules a terrain snapshot");
+    world_set_block(gs.world, 6, 109, 6, BLOCK_WOOL_RED, 0);
     gs.player.health = 0;
     gs.dropped_items[0] = (DroppedItem){.active = true, .x = 9, .y = 100, .stack = {ITEM_DIAMOND, 7, 0}};
     game_return_to_title(&gs, true);
     PROP_ASSERT(!gs.world && game_load_existing_world(&gs), "Reload game save");
+    PROP_ASSERT(world_get_block(gs.world, 6, 109, 6) == BLOCK_WOOL_RED,
+                "An earlier writeback cannot overwrite an edit made before save");
     PROP_ASSERT(gs.player.x == 6.5f && gs.player.health == 20 && gs.world->tick_count == 123456 &&
                 gs.dropped_items[0].active && gs.dropped_items[0].stack.count == 7,
                 "Save preserves death drops, respawn and world ticks");
