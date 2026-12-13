@@ -88,11 +88,13 @@ cd native
 make r36s
 ```
 
-The R36S defaults to a 480×360 world with a 640×480 HUD. Use Settings → Resolution Scale to select 1.00× for native terrain or 0.50× for more performance. Existing settings take priority.
+The R36S defaults to a 480×360 world, a 640×480 HUD and a three-chunk render radius. Use Settings → Resolution Scale to select 1.00× for native terrain or 0.50× for fewer world pixels. Existing settings take priority.
 
 On ArkOS systems with both the legacy Wayland and newer GBM Mali libraries, launch with `bash tools/r36s-gbm.sh native/camada-zero-r36s --save-dir PATH`. The wrapper resolves SDL's legacy filename to the same driver already used by EGL, GLES and GBM for this process only. Set `CZ_SYSTEM_MALI=1` to bypass it. The SSH helper `tools/r36s-run.sh` includes this workaround automatically.
 
 For frame-rate comparisons, run `./camada-zero-r36s --autodemo` on the handheld. The 15-second route reports elapsed-time FPS. Compare the same render distance and world resolution; the HUD remains at 640×480 at all scales. `make test` runs simulation and property checks on a Linux host; `make bench` measures CPU and file I/O, not GPU frame rate.
+
+Use `--explore-bench` for a 120-second Creative flyover across 960 blocks eastward with lateral turns. It generates terrain without reading or writing world saves. The log reports four 30-second windows, overall frame times, frames that installed chunks, and frames that crossed chunk boundaries. These groups can overlap. Percentiles use millisecond ceilings (capped at 1000 ms); `over_33ms` counts frames longer than 1/30 second. Timings include buffer swaps, not physical display refreshes.
 
 ### Browser (`unkernel` static `aarch64-linux-musl` + Vite)
 

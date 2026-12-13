@@ -46,9 +46,15 @@ GLuint mesher_get_quad_ibo(void) {
 void mesher_free_chunk_data(Chunk *c) {
     if (!c || !c->render_data) return;
     RenderChunkData *rcd = (RenderChunkData *)c->render_data;
+    GLuint buffers[CHUNK_SECTIONS * MESH_PASSES];
+    int count = 0;
     for (int s = 0; s < CHUNK_SECTIONS; s++) {
-        glDeleteBuffers(MESH_PASSES, rcd->sections[s].vbo);
+        for (int pass = 0; pass < MESH_PASSES; pass++) {
+            GLuint buffer = rcd->sections[s].vbo[pass];
+            if (buffer) buffers[count++] = buffer;
+        }
     }
+    if (count) glDeleteBuffers(count, buffers);
     free(rcd);
     c->render_data = NULL;
 }

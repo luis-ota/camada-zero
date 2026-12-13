@@ -358,6 +358,9 @@ void player_update(GameState *gs, float dt) {
         }
     }
     AABB test_x = player_make_aabb(p->x + dx, p->y, p->z, height);
+    /* A fast flying player can cross a thin panel in a single long frame. */
+    if (dx > 2 * PLAYER_HALF_W) test_x.min_x = p->x + PLAYER_HALF_W;
+    if (dx < -2 * PLAYER_HALF_W) test_x.max_x = p->x - PLAYER_HALF_W;
     if (!world_aabb_collides(w, test_x)) {
         p->x += dx;
     } else if (p->on_ground && !sneak_held) {
@@ -384,6 +387,8 @@ void player_update(GameState *gs, float dt) {
         }
     }
     AABB test_z = player_make_aabb(p->x, p->y, p->z + dz, height);
+    if (dz > 2 * PLAYER_HALF_W) test_z.min_z = p->z + PLAYER_HALF_W;
+    if (dz < -2 * PLAYER_HALF_W) test_z.max_z = p->z - PLAYER_HALF_W;
     if (!world_aabb_collides(w, test_z)) {
         p->z += dz;
     } else if (p->on_ground && !sneak_held) {

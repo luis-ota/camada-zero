@@ -14,6 +14,80 @@ static bool g_inv_closed = false;
 static bool g_night_set = false;
 static bool g_hotbar_switched = false;
 static bool g_torch_placed = false;
+static bool explore;
+static uint32_t installed;
+static int last_cx, last_cz;
+static float start_x, start_z;
+
+typedef struct {
+    unsigned frames, over_33, bins[1001];
+    double seconds;
+    float worst_ms;
+} FrameStats;
+
+static FrameStats total, loading, crossing, window;
+
+static void record_frame(FrameStats *stats, float dt) {
+    float ms = dt * 1000.f;
+    stats->frames++;
+    stats->seconds += dt;
+    stats->bins[cz_clampi((int)ceilf(ms), 0, 1000)]++;
+    if (dt > 1.f / 30.f) stats->over_33++;
+    if (ms > stats->worst_ms) stats->worst_ms = ms;
+}
+
+static int percentile(const FrameStats *stats, unsigned pct) {
+    unsigned cumulative = 0;
+    for (int ms = 0; ms < 1000; ms++) {
+        cumulative += stats->bins[ms];
+        if (cumulative * 100 >= stats->frames * pct) return ms;
+    }
+    return 1000;
+}
+
+static void report(const char *name, const FrameStats *stats) {
+    if (!stats->frames || !stats->seconds) return;
+    fprintf(stderr, "EXPLORE %s frames=%u avg_fps=%.2f p50_ms=%d p95_ms=%d p99_ms=%d max_ms=%.2f over_33ms=%u\n",
+            name, stats->frames, stats->frames / stats->seconds, percentile(stats, 50),
+            percentile(stats, 95), percentile(stats, 99), stats->worst_ms, stats->over_33);
+}
+
+/* Record the previous presented frame, including its streaming work and swap.
+   Use elapsed time for the route so faster devices cover the same terrain. */
+static void explore_update(GameState *gs, float dt) {
+    World *w = gs->world;
+    if (g_demo_frames++ > 0) {
+        record_frame(&total, dt);
+        record_frame(&window, dt);
+        if (w->chunks_installed != installed) record_frame(&loading, dt);
+        if (w->center_cx != last_cx || w->center_cz != last_cz) record_frame(&crossing, dt);
+    }
+    last_cx = w->center_cx;
+    last_cz = w->center_cz;
+    installed = w->chunks_installed;
+    if (total.seconds >= (gs->autodemo_phase + 1) * 30) {
+        report("window", &window);
+        window = (FrameStats){0};
+        gs->autodemo_phase++;
+    }
+    if (total.seconds >= gs->autodemo_duration) {
+        report("all", &total);
+        report("chunk_install", &loading);
+        report("boundary", &crossing);
+        fprintf(stderr, "EXPLORE_COMPLETE seconds=%.3f chunks=%u crossings=%u\n",
+                total.seconds, installed, crossing.frames);
+        gs->autodemo_active = gs->running = false;
+        return;
+    }
+    float t = (float)total.seconds;
+    gs->player.x = start_x + 8.f * t;
+    gs->player.z = start_z + 16.f * sinf(t * .24f);
+    gs->player.y = 82.f + 4.f * sinf(t * .35f);
+    gs->player.yaw = (float)M_PI / 2 + .48f * cosf(t * .24f);
+    gs->player.pitch = -.55f;
+    gs->player.flying = true;
+    gs->input = (InputState){0};
+}
 
 static bool file_exists(const char *path) {
     return access(path, F_OK) == 0;
@@ -29,7 +103,12 @@ static void press_action(InputState *in, GameAction act) {
 void autodemo_init(GameState *gs, int argc, char **argv) {
     if (!gs) return;
     bool trigger = file_exists("/tmp/camada_zero_autodemo") || file_exists("./autodemo.flag");
+    explore = false;
     for (int i = 1; i < argc; i++) {
+        if (argv[i] && strcmp(argv[i], "--explore-bench") == 0) {
+            trigger = explore = true;
+            break;
+        }
         if (argv[i] && strcmp(argv[i], "--autodemo") == 0) {
             trigger = true;
             break;
@@ -39,7 +118,7 @@ void autodemo_init(GameState *gs, int argc, char **argv) {
 
     gs->autodemo_active = true;
     gs->autodemo_timer = 0.0f;
-    gs->autodemo_duration = 15.0f;
+    gs->autodemo_duration = explore ? 120.f : 15.f;
     gs->autodemo_phase = 0;
     g_demo_frames = 0;
     g_demo_min_fps = 9999.0f;
@@ -54,13 +133,27 @@ void autodemo_init(GameState *gs, int argc, char **argv) {
     fprintf(stderr, "AUTODEMO_START duration=%.1fs\n", gs->autodemo_duration);
     fflush(stderr);
 
-    game_start_new_world(gs, 421337u, GAMEMODE_SURVIVAL, DIFF_NORMAL);
+    game_start_new_world(gs, 421337u, explore ? GAMEMODE_CREATIVE : GAMEMODE_SURVIVAL, DIFF_NORMAL);
+    if (!gs->world) {
+        gs->running = false;
+        return;
+    }
+    if (explore) {
+        total = loading = crossing = window = (FrameStats){0};
+        start_x = gs->player.x;
+        start_z = gs->player.z;
+        return;
+    }
     gs->player.pitch = -0.04f;
     ui_show_toast(&gs->ui, "Autodemo Showcase", 2.5f);
 }
 
 void autodemo_update(GameState *gs, float dt) {
     if (!gs || !gs->autodemo_active) return;
+    if (explore) {
+        explore_update(gs, dt);
+        return;
+    }
 
     gs->autodemo_timer += dt;
     g_demo_time_accum += dt;

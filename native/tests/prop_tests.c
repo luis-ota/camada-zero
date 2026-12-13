@@ -953,6 +953,7 @@ static void prop_interactions(void) {
     player_init(&gs.player, 5.5f, 110, 8.5f, GAMEMODE_SURVIVAL);
     gs.player.yaw = M_PI / 2;
     gs.player.inv.slots[0] = (ItemStack){ITEM_BOW, 1, 10};
+    gs.player.inv.slots[1] = (ItemStack){ITEM_ARROW, 1, 0};
     gs.input.down[ACT_L1] = gs.input.pressed[ACT_L1] = true;
     world_set_block(w, 8, 110, 8, BLOCK_DOOR, 1);
     world_set_block(w, 8, 111, 8, BLOCK_DOOR, 9);
@@ -962,6 +963,7 @@ static void prop_interactions(void) {
     gs.input.pressed[ACT_L1] = false;
     gameplay_update_interaction(&gs, .016f);
     PROP_ASSERT(world_get_meta(w, 8, 110, 8) == 5, "Holding use does not toggle repeatedly");
+    PROP_ASSERT(gs.player.bow_charge == 0, "Holding use after opening does not start a bow shot");
     world_set_block(w, 8, 111, 8, BLOCK_AIR, 0);
     world_set_block(w, 8, 110, 8, BLOCK_BED, 0);
     gs.player.inv.slots[0] = (ItemStack){ITEM_BREAD, 2, 0};
@@ -974,6 +976,68 @@ static void prop_interactions(void) {
     PROP_ASSERT(w->day_count == 4 && w->time_of_day < .1f, "Use bed at night skips to morning");
     player_respawn(&gs);
     PROP_ASSERT(gs.player.x == 8.5f && gs.player.y == 110.5f, "Respawn on the mattress");
+    world_destroy(w);
+}
+
+static void prop_door_passage(void) {
+    GameState gs = {.world = world_create(441, NULL), .mode = GAMEMODE_SURVIVAL};
+    World *w = gs.world;
+    wait_chunk_ready(w, -1, -1);
+    for (int x = -13; x <= -3; x++)
+        for (int z = -13; z <= -3; z++) world_set_block(w, x, 109, z, BLOCK_STONE, 0);
+    const Vec3 dirs[] = {{0,0,-1}, {1,0,0}, {0,0,1}, {-1,0,0}};
+    Vec3 center = {-7.5f, 110.5f, -7.5f};
+    for (int facing = 0; facing < 4; facing++) {
+        Vec3 forward = dirs[facing], side = dirs[(facing + 1) % 4];
+        Vec3 start = vec3_sub(center, vec3_scale(forward, 2));
+        int x = -8 + 2 * (int)forward.x, z = -8 + 2 * (int)forward.z;
+        world_set_block(w, x, 111, z, BLOCK_CRAFTING_TABLE, 0);
+        for (int open = 0; open < 2; open++) {
+            for (int half = 0; half < 2; half++) {
+                world_set_block(w, -8, 110 + half, -8, BLOCK_DOOR, facing | open * 4 | half * 8);
+                Vec3 origin = start;
+                origin.y += half;
+                RaycastHit pick = raycast_world(w, origin, forward, 3);
+                RaycastHit solid = raycast_solid(w, origin, forward, 3);
+                PROP_ASSERT(pick.hit == !open && solid.hit == !open, "Selection and visibility agree");
+                if (!open) {
+                    PROP_ASSERT(pick.block == BLOCK_DOOR && fabsf(pick.dist - 2.3125f) < .001f,
+                                "Closed panel is on the far edge, not the whole voxel");
+                } else {
+                    Vec3 inside = center;
+                    inside.y += half;
+                    RaycastHit panel = raycast_world(w, inside, side, 1);
+                    PROP_ASSERT(panel.block == BLOCK_DOOR && fabsf(panel.dist - .3125f) < .001f,
+                                "Open panel remains selectable from inside the voxel");
+                    PROP_ASSERT(raycast_solid(w, inside, side, 1).hit, "Open panel blocks side shots");
+                }
+            }
+            player_init(&gs.player, start.x, 110, start.z, gs.mode);
+            gs.player.yaw = facing * (float)M_PI * .5f;
+            gs.input = (InputState){.ly = -1};
+            if (open) {
+                gs.input.down[ACT_L1] = gs.input.pressed[ACT_L1] = true;
+                gameplay_update_interaction(&gs, .016f);
+                PROP_ASSERT(gs.ui.screen == SCREEN_CRAFTING && gs.player.target.block == BLOCK_CRAFTING_TABLE,
+                            "Use reaches the workstation through an open door");
+                gs.ui.screen = SCREEN_PLAYING;
+            }
+            for (int i = 0; i < 48; i++) player_update(&gs, 1.f / 60);
+            float travel = (gs.player.x - start.x) * forward.x + (gs.player.z - start.z) * forward.z;
+            PROP_ASSERT(open ? travel > 2.6f : travel < 2.05f, "Only open doors permit passage");
+        }
+        world_set_block(w, x, 111, z, BLOCK_AIR, 0);
+    }
+    gs.mode = GAMEMODE_CREATIVE;
+    player_init(&gs.player, -7.54f, 110, -7.5f, gs.mode);
+    gs.player.flying = gs.player.sprinting = true;
+    gs.player.vx = 18.f;
+    gs.player.yaw = (float)M_PI / 2;
+    gs.input = (InputState){.ly = -1};
+    world_set_block(w, -8, 110, -8, BLOCK_DOOR, 1);
+    world_set_block(w, -8, 111, -8, BLOCK_DOOR, 9);
+    player_update(&gs, .05f);
+    PROP_ASSERT(gs.player.x < -7.48f, "Fast flight cannot skip a closed panel");
     world_destroy(w);
 }
 
@@ -1122,11 +1186,13 @@ int main(void) {
     printf("PASS prop_interactions (L1 door, sleep and respawn)\n");
     prop_wall_occlusion();
     printf("PASS prop_wall_occlusion (all hostile types)\n");
+    prop_door_passage();
+    printf("PASS prop_door_passage (4 orientations, both halves, movement and use)\n");
     prop_session_resume();
     printf("PASS prop_session_resume\n");
     prop_container_limits();
     printf("PASS prop_container_limits\n");
     double elapsed = platform_get_time_sec() - t0;
-    printf("ALL 19 PROPERTY SUITES PASSED (%d assertions) in %.3fs\n", g_checks, elapsed);
+    printf("ALL 20 PROPERTY SUITES PASSED (%d assertions) in %.3fs\n", g_checks, elapsed);
     return 0;
 }

@@ -2,6 +2,7 @@
 #define CZ_CORE_BLOCKS_H
 
 #include "types.h"
+#include "geometry.h"
 
 typedef enum {
     BLOCK_AIR = 0,

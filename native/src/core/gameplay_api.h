@@ -94,6 +94,7 @@ typedef struct {
     float eat_timer;
     float bow_charge;
     float place_cooldown;
+    bool use_consumed;
     float attack_cooldown;
 
     /* Double-tap A for creative fly */

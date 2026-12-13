@@ -320,8 +320,9 @@ static void toggle_door(GameState *gs, int32_t x, int32_t y, int32_t z) {
     Player *p = &gs->player;
     AABB body = {p->x - 0.3f, p->y, p->z - 0.3f,
                  p->x + 0.3f, p->y + (p->sneaking ? 1.5f : 1.8f), p->z + 0.3f};
-    AABB closed = {x, base, z, x + 1, base + height, z + 1};
-    if (!(bottom_meta & 0x04) && aabb_intersects(body, closed)) {
+    AABB panel = door_box(x, base, z, bottom_meta);
+    panel.max_y = base + height;
+    if (aabb_intersects(body, panel)) {
         ui_show_toast(&gs->ui, "Step out of the doorway", 1.5f);
         return;
     }

@@ -262,13 +262,11 @@ static bool evict_chunk(World *w, int slot) {
         we->deferred[slot] = NULL;
         we->deferred_count--;
     }
-    lighting_sync_edges(w, c, true);
-    mark_neighbors_dirty(w, c->cx, c->cz);
-    release_chunk(c);
     return true;
 }
 
 static void install_chunk(World *w, Chunk *c, bool restored) {
+    w->chunks_installed++;
     c->loaded = true;
     w->chunks[chunk_slot(c->cx, c->cz)] = c;
     if (!restored) populate_structure_chests(w, c);
@@ -290,7 +288,7 @@ void world_update_streaming(World *w, float player_x, float player_z, int render
     int count = 0;
     pthread_mutex_lock(&we->mtx);
     if (we->retry && --we->retry_delay <= 0) changed = true;
-    while (we->done_head < we->done_tail && (changed || count < 4)) {
+    while (we->done_head < we->done_tail && (changed || count < 2)) {
         ready[count++] = we->done[we->done_head++];
     }
     if (changed) {
@@ -307,11 +305,22 @@ void world_update_streaming(World *w, float player_x, float player_z, int render
     we->streaming = true;
     bool retry = false;
     if (changed) {
+        Chunk *removed[WORLD_MAX_CHUNKS];
+        int removed_count = 0;
         for (int i = 0; i < WORLD_MAX_CHUNKS; i++) {
             Chunk *c = w->chunks[i];
             if (c && (abs(c->cx - pcx) > r || abs(c->cz - pcz) > r)) {
-                if (!evict_chunk(w, i)) retry = true;
+                if (evict_chunk(w, i)) removed[removed_count++] = c;
+                else retry = true;
             }
+        }
+        /* Detach the entire outgoing strip before propagating light. Adjacent
+           evictions should never relight or invalidate one another. */
+        for (int i = 0; i < removed_count; i++) {
+            Chunk *c = removed[i];
+            lighting_sync_edges(w, c, true);
+            mark_neighbors_dirty(w, c->cx, c->cz);
+            release_chunk(c);
         }
     }
     for (int i = 0; i < count; i++) {

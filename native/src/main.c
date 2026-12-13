@@ -39,10 +39,11 @@ static void save_settings(const GameState *gs) {
 static void init_default_settings(GameSettings *s) {
     s->look_sensitivity = 2.2f;
     s->invert_y = false;
-    s->render_distance = 4;
 #ifdef CZ_PLATFORM_R36S
+    s->render_distance = 3;
     s->res_scale = 0.75f;
 #else
+    s->render_distance = 4;
     s->res_scale = 1.0f;
 #endif
     s->ao_enabled = true;

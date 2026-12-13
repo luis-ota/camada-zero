@@ -6,14 +6,6 @@
 
 enum { MESH_OPAQUE, MESH_CUTOUT, MESH_BLEND, MESH_PASSES };
 
-/* North, east, south, west. Opening rotates around the same corner.
- * Bounds are min X/Z, max X/Z in sixteenths of a block. */
-static inline const int16_t *door_bounds(uint8_t meta) {
-    static const int16_t bounds[4][4] = {
-        {0, 0, 16, 3}, {13, 0, 16, 16}, {0, 13, 16, 16}, {0, 0, 3, 16}
-    };
-    return bounds[((meta & 3) + ((meta & 0x04) != 0)) & 3];
-}
 
 typedef struct {
     GLuint vbo[MESH_PASSES];

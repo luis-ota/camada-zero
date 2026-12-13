@@ -135,7 +135,8 @@ static int direct_sky(int slot, int i) {
     if (update.valid[slot][col] != update.stamp) {
         update.valid[slot][col] = update.stamp;
         const Chunk *c = update.chunks[slot];
-        int s = 15, y = CHUNK_H - 1;
+        int s = 15, y = c->max_y;
+        memset(values + y + 1, 15, CHUNK_H - y - 1);
         for (; y >= 0 && s; y--) {
             s = attenuate(s, opacity[c->blocks[(y << 8) + col]]);
             values[y] = (uint8_t)s;

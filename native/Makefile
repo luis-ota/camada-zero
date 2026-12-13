@@ -125,11 +125,16 @@ CORE_SIM_SRCS := \
 	src/mobs/combat.c
 
 TEST_HEADERS := $(wildcard src/core/*.h src/mobs/*.h src/render/*.h)
-build/invariants_verify build/prop_tests build/bench: $(TEST_HEADERS) Makefile
+build/invariants_verify build/prop_tests build/bench build/software_doors: $(TEST_HEADERS) Makefile
 
-test: build/invariants_verify build/prop_tests
+test: build/invariants_verify build/prop_tests build/software_doors
 	./build/invariants_verify
 	./build/prop_tests
+	./build/software_doors
+
+build/software_doors: tests/software_doors.c $(WORLD_SRCS) src/platform/software_render.c src/render/atlas.c
+	@mkdir -p build
+	$(CC) $(CFLAGS) -o $@ $(filter %.c,$^) -lm -lpthread
 
 build/invariants_verify: tests/invariants_verify.c $(CORE_SIM_SRCS)
 	@mkdir -p build

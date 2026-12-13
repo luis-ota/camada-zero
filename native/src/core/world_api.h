@@ -75,6 +75,7 @@ struct World {
     int32_t center_cx;
     int32_t center_cz;
     int32_t load_radius;
+    uint32_t chunks_installed;
 
     Chunk *chunks[WORLD_MAX_CHUNKS];
     BlockEntity block_entities[MAX_BLOCK_ENTITIES];

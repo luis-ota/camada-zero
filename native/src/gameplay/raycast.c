@@ -5,7 +5,6 @@
 
 typedef enum { PICK_BLOCK, PICK_FLUID, SOLID_ONLY } RayMode;
 
-static bool ray_aabb_intersect(Vec3 orig, Vec3 dir, AABB box, float max_dist, float *out_t, int *face);
 
 static RaycastHit raycast_internal(const World *w, Vec3 origin, Vec3 dir, float max_dist, RayMode mode) {
     RaycastHit res = {0};
@@ -43,13 +42,13 @@ static RaycastHit raycast_internal(const World *w, Vec3 origin, Vec3 dir, float 
     while (t <= max_dist) {
         if (chunk && (unsigned)by < CHUNK_H) {
             BlockId blk = (BlockId)chunk->blocks[chunk_idx(lx, by, lz)];
-            if (blk != BLOCK_AIR && (mode == SOLID_ONLY ? blocks_motion(w, blk, bx, by, bz)
+            if (blk != BLOCK_AIR && (mode == SOLID_ONLY ? block_is_solid(blk)
                                       : mode == PICK_FLUID || !block_is_fluid(blk))) {
                 BlockRenderShape shape = block_get_def(blk)->shape;
-                if (shape == RENDER_SHAPE_SLAB || shape == RENDER_SHAPE_BED ||
+                if (shape == RENDER_SHAPE_DOOR || shape == RENDER_SHAPE_SLAB || shape == RENDER_SHAPE_BED ||
                     shape == RENDER_SHAPE_SNOW_LAYER || shape == RENDER_SHAPE_CACTUS) {
                     int face = -1;
-                    if (!ray_aabb_intersect(origin, (Vec3){dx, dy, dz}, block_bounds(blk, bx, by, bz),
+                    if (!ray_aabb_intersect(origin, (Vec3){dx, dy, dz}, world_block_bounds(w, blk, bx, by, bz),
                                             max_dist, &t, &face)) goto advance;
                     nx = face == 0 ? -step_x : 0;
                     ny = face == 1 ? -step_y : 0;
@@ -323,33 +322,6 @@ void remove_destroyed_block(GameState *gs, int32_t bx, int32_t by, int32_t bz, B
     if (other_y >= 0) check_break_unsupported_neighbors(gs, bx, other_y, bz);
 }
 
-static bool ray_aabb_intersect(Vec3 orig, Vec3 dir, AABB box, float max_dist, float *out_t, int *face) {
-    float tmin = 0.0f;
-    float tmax = max_dist;
-    const float o[3] = {orig.x, orig.y, orig.z};
-    const float d[3] = {dir.x, dir.y, dir.z};
-    const float bmin[3] = {box.min_x, box.min_y, box.min_z};
-    const float bmax[3] = {box.max_x, box.max_y, box.max_z};
-
-    for (int i = 0; i < 3; i++) {
-        if (fabsf(d[i]) < 1e-6f) {
-            if (o[i] < bmin[i] || o[i] > bmax[i]) return false;
-        } else {
-            float inv = 1.0f / d[i];
-            float t1 = (bmin[i] - o[i]) * inv;
-            float t2 = (bmax[i] - o[i]) * inv;
-            if (t1 > t2) { float tmp = t1; t1 = t2; t2 = tmp; }
-            if (t1 > tmin) {
-                tmin = t1;
-                if (face) *face = i;
-            }
-            if (t2 < tmax) tmax = t2;
-            if (tmin > tmax) return false;
-        }
-    }
-    *out_t = tmin;
-    return true;
-}
 
 int melee_target(const GameState *gs, Vec3 origin, Vec3 dir) {
     const float max_dist = 4.2f;
@@ -403,6 +375,8 @@ void gameplay_update_interaction(GameState *gs, float dt) {
 
     BlockId previous_block = p->target.block;
     p->target = raycast_world(gs->world, origin, look, 5.0f);
+    /* Opening a door may expose a new target on the very next frame. */
+    if (!in->down[ACT_L1] || in->pressed[ACT_L1]) p->use_consumed = false;
 
     ItemStack *held = inventory_get_held(&p->inv);
     ItemId held_id = held ? held->id : ITEM_NONE;
@@ -410,7 +384,8 @@ void gameplay_update_interaction(GameState *gs, float dt) {
 
     /* Use takes priority over charging, eating, equipping and placing.
      * Sneak deliberately bypasses interaction for adjacent placement. */
-    if ((in->pressed[ACT_L1] || in->down[ACT_L1]) && !p->sneaking && !in->down[ACT_L2] && p->target.hit) {
+    if (!p->use_consumed && (in->pressed[ACT_L1] || in->down[ACT_L1]) &&
+        !p->sneaking && !in->down[ACT_L2] && p->target.hit) {
         int x = p->target.bx, y = p->target.by, z = p->target.bz;
         BlockId id = p->target.block;
         if (id == BLOCK_DOOR || id == BLOCK_BED || id == BLOCK_CHEST || id == BLOCK_CRAFTING_TABLE ||
@@ -420,12 +395,12 @@ void gameplay_update_interaction(GameState *gs, float dt) {
             if (!in->pressed[ACT_L1]) return;
             if (id == BLOCK_DOOR) {
                 uint8_t meta = world_get_meta(gs->world, x, y, z);
-                if (meta & 4) {
-                    int base = y - ((meta & 8) != 0);
-                    if (mob_occupies(gs, (AABB){x, base, z, x + 1, base + 2, z + 1})) return;
-                }
+                AABB panel = door_box(x, y - ((meta & 8) != 0), z, meta ^ 4);
+                panel.max_y += 1;
+                if (mob_occupies(gs, panel)) return;
             }
             if (dynamics_try_interact_block(gs, x, y, z)) {
+                p->use_consumed = true;
                 p->swing_timer = 0.2f;
                 return;
             }
@@ -488,6 +463,8 @@ void gameplay_update_interaction(GameState *gs, float dt) {
         p->breaking = false;
         p->break_progress = 0.0f;
     }
+
+    if (p->use_consumed) return;
 
     /* Bow aiming & firing */
     if (held_id == ITEM_BOW) {
@@ -635,12 +612,13 @@ void gameplay_update_interaction(GameState *gs, float dt) {
         int32_t hit_ny = target_def->replaceable ? 0 : p->target.ny;
 
         if (can_place_block_at(gs->world, place_blk, px, py, pz, hit_ny)) {
-            AABB b_box = block_bounds(place_blk, px, py, pz);
+            uint8_t meta = player_facing_dir(p->yaw);
+            AABB b_box = place_blk == BLOCK_DOOR ? door_box(px, py, pz, meta)
+                                                 : block_bounds(place_blk, px, py, pz);
             if (place_blk == BLOCK_DOOR) b_box.max_y += 1.0f;
             float height = p->sneaking || in->down[ACT_L2] ? 1.5f : 1.8f;
             AABB body = {p->x - 0.3f, p->y, p->z - 0.3f, p->x + 0.3f, p->y + height, p->z + 0.3f};
             if (!block_is_solid(place_blk) || (!aabb_intersects(body, b_box) && !mob_occupies(gs, b_box))) {
-                uint8_t meta = player_facing_dir(p->yaw);
                 if (place_blk == BLOCK_DOOR) {
                     world_set_block(gs->world, px, py, pz, BLOCK_DOOR, meta);
                     world_set_block(gs->world, px, py + 1, pz, BLOCK_DOOR, (uint8_t)(meta | 0x08));

@@ -272,9 +272,13 @@ void renderer_render_world(Renderer *r, GameState *gs) {
             int hit_tu = 0, hit_tv = 0, hit_cr = 0, hit_cg = 0, hit_cb = 0;
             bool in_water = false;
 
-            /* Pure integer Q16.16 DDA inner loop */
+            /* The eye can be inside a door voxel without touching its panel. */
+            bool check_eye = blocks && (unsigned)by < CHUNK_H &&
+                             blocks[chunk_idx(lx, by, lz)] == BLOCK_DOOR;
             while (t_fp < max_dist_fp) {
-                if (tm_x < tm_y) {
+                if (check_eye) {
+                    check_eye = false;
+                } else if (tm_x < tm_y) {
                     if (tm_x < tm_z) {
                         t_fp = tm_x; tm_x += td_x; lx += step_x; hit_axis = 0; nx = -step_x; ny = 0; nz = 0;
                         if ((unsigned)lx >= 16u) {
@@ -317,10 +321,25 @@ void renderer_render_world(Renderer *r, GameState *gs) {
                 if (blk == BLOCK_AIR) continue;
                 if (blk == BLOCK_WATER) { in_water = true; continue; }
 
+                uint8_t door_meta = 0;
+                if (blk == BLOCK_DOOR) {
+                    door_meta = c->meta[chunk_idx(lx, by, lz)];
+                    AABB panel = door_box(cx * CHUNK_W + lx, by, cz * CHUNK_D + lz, door_meta);
+                    float distance;
+                    int axis = -1;
+                    if (!ray_aabb_intersect(eye, (Vec3){dx, dy, dz}, panel, 24.f, &distance, &axis) ||
+                        axis < 0) continue;
+                    t_fp = (int32_t)(distance * FP_ONE);
+                    hit_axis = axis;
+                    nx = axis == 0 ? -step_x : 0;
+                    ny = axis == 1 ? -step_y : 0;
+                    nz = axis == 2 ? -step_z : 0;
+                }
+
                 int32_t t_q12 = t_fp >> 4;
-                int32_t hx = eye_x_fp + ((dx_fp * t_q12) >> 12);
-                int32_t hy = eye_y_fp + ((dy_fp * t_q12) >> 12);
-                int32_t hz = eye_z_fp + ((dz_fp * t_q12) >> 12);
+                int32_t hx = eye_x_fp + (int32_t)(((int64_t)dx_fp * t_q12) >> 12);
+                int32_t hy = eye_y_fp + (int32_t)(((int64_t)dy_fp * t_q12) >> 12);
+                int32_t hz = eye_z_fp + (int32_t)(((int64_t)dz_fp * t_q12) >> 12);
 
                 int tu, tv;
                 if (hit_axis == 0) { tu = (hz >> 12) & 15; tv = 15 - ((hy >> 12) & 15); }
@@ -329,6 +348,15 @@ void renderer_render_world(Renderer *r, GameState *gs) {
 
                 const BlockDef *def = block_get_def(blk);
                 uint8_t tile = (ny > 0) ? def->tile_top : ((ny < 0) ? def->tile_bottom : def->tile_side);
+                if (blk == BLOCK_DOOR) {
+                    const int16_t *b = door_bounds(door_meta);
+                    bool along_z = b[3] - b[1] == 16;
+                    tile = 22;
+                    if (hit_axis == (along_z ? 0 : 2)) {
+                        tile = (door_meta & 8) ? 75 : 74;
+                        if ((b[0] == 0 && b[1] == 0) != ((door_meta & 4) != 0)) tu = 15 - tu;
+                    }
+                }
                 int aidx = ((((tile >> 4) * 16) + tv) * ATLAS_W + (((tile & 15) * 16) + tu)) * 4;
                 if (def->transparent && r->atlas_rgba[aidx + 3] < 128) continue;
 
@@ -347,7 +375,7 @@ void renderer_render_world(Renderer *r, GameState *gs) {
             }
 
             int face_fp = (ny > 0) ? 256 : ((ny < 0) ? 140 : ((nx != 0) ? 184 : 205));
-            int32_t bx_w = (cx << 4) + lx, bz_w = (cz << 4) + lz;
+            int32_t bx_w = cx * CHUNK_W + lx, bz_w = cz * CHUNK_D + lz;
             int lnx = lx + nx, lny = by + ny, lnz = lz + nz;
             uint8_t packed_l = 0xF0;
             if ((unsigned)lny < CHUNK_H) {

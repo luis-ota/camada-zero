@@ -20,8 +20,9 @@ static inline AABB block_bounds(BlockId id, int x, int y, int z) {
     return b;
 }
 
-static inline bool blocks_motion(const World *w, BlockId id, int x, int y, int z) {
-    return block_is_solid(id) && !(id == BLOCK_DOOR && (world_get_meta(w, x, y, z) & 4));
+static inline AABB world_block_bounds(const World *w, BlockId id, int x, int y, int z) {
+    return id == BLOCK_DOOR ? door_box(x, y, z, world_get_meta(w, x, y, z))
+                            : block_bounds(id, x, y, z);
 }
 
 /* Sweep the full vertical interval and snap to the first crossed surface.
@@ -41,8 +42,8 @@ static inline bool body_sweep(const World *w, AABB box, float dy, float *feet) {
         for (int z = cz_floori(box.min_z); z <= cz_floori(box.max_z); ++z) {
             for (int x = cz_floori(box.min_x); x <= cz_floori(box.max_x); ++x) {
                 BlockId id = y < 0 ? BLOCK_BEDROCK : world_get_block(w, x, y, z);
-                if (!blocks_motion(w, id, x, y, z)) continue;
-                AABB b = block_bounds(id, x, y, z);
+                if (!block_is_solid(id)) continue;
+                AABB b = world_block_bounds(w, id, x, y, z);
                 if (!aabb_intersects(box, b)) continue;
                 if (!feet) return true;
                 if (dy < 0 && b.max_y > dest) dest = b.max_y;
