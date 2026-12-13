@@ -65,7 +65,25 @@ typedef struct {
 
 typedef struct World World;
 
+typedef struct {
+    double (*now)(void);
+    double read, write, wait, light, mesh, generate, release, background;
+    double fluids, relight;
+    unsigned writes, gravity, liquids;
+} StreamProfile;
+
+static inline double profile_time(const StreamProfile *p) {
+    return p->now ? p->now() : 0;
+}
+
+#define PROFILE_STAGE(p, field, action) do { \
+    double stage_start = profile_time(p); \
+    action; \
+    (p)->field += profile_time(p) - stage_start; \
+} while (0)
+
 struct World {
+    StreamProfile profile;
     uint32_t seed;
     char save_dir[256];
     float time_of_day;        /* 0.0 .. 1.0 (0.0=dawn, 0.25=noon, 0.5=dusk, 0.75=midnight) */
@@ -80,6 +98,7 @@ struct World {
 
     Chunk *chunks[WORLD_MAX_CHUNKS];
     BlockEntity block_entities[MAX_BLOCK_ENTITIES];
+    BlockEntity clean_entities[MAX_BLOCK_ENTITIES];
 
     /* Pending fluid / gravity update ring buffer */
     IVec3 fluid_queue[2048];
@@ -150,6 +169,7 @@ bool world_load_meta(const char *save_dir, uint32_t *out_seed, float *out_time, 
 WorldChunkLoadResult world_try_load_chunk_disk(World *w, Chunk *c);
 /* Valid for one streaming pass after all outgoing chunks have been saved. */
 bool world_resolve_chunk_layout(const World *w, bool *flat);
+void world_snapshot_entities(World *w, const Chunk *c);
 void world_finish_writeback(World *w);
 WorldChunkLoadResult world_read_chunk_layout(World *w, Chunk *c, bool flat);
 bool world_load_chunk_disk(World *w, Chunk *c);

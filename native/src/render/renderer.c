@@ -1009,7 +1009,7 @@ void renderer_render_world(Renderer *r, GameState *gs) {
             Chunk *c = w->chunks[i];
             if (!c || !c->loaded || !c->generated) continue;
             if (c->light_dirty) {
-                lighting_compute_chunk(w, c);
+                PROFILE_STAGE(&w->profile, light, lighting_compute_chunk(w, c));
             }
             if (abs(c->cx - w->center_cx) > r->radius || abs(c->cz - w->center_cz) > r->radius) continue;
             RenderChunkData *data = c->render_data;
@@ -1034,7 +1034,7 @@ void renderer_render_world(Renderer *r, GameState *gs) {
             }
         }
         if (!best_c) break;
-        mesher_build_section(w, best_c, best_sec, r->ao);
+        PROFILE_STAGE(&w->profile, mesh, mesher_build_section(w, best_c, best_sec, r->ao));
         r->stats.chunks_meshed_this_frame++;
     }
 

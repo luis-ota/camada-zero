@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "core/world_api.h"
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -21,6 +22,7 @@ typedef struct Writeback {
     Chunk chunk;
     pthread_t thread;
     bool saved;
+    atomic_bool done;
 } Writeback;
 
 typedef struct {
@@ -44,6 +46,7 @@ typedef struct {
     bool retry;
     int retry_delay;
     bool streaming;
+    unsigned flush_delay;
     /* Spill only during large cascades, never grow the hot ring. */
     uint8_t *deferred[WORLD_MAX_CHUNKS];
     int deferred_count;
@@ -165,14 +168,17 @@ World *world_create(uint32_t seed, const char *save_dir) {
    Join before another disk pass can read or replace the same file. */
 static void *write_chunk_copy(void *arg) {
     Writeback *job = arg;
-    job->saved = world_save_chunk_disk(&job->snapshot, &job->chunk);
+    PROFILE_STAGE(&job->snapshot.profile, background,
+                  job->saved = world_save_chunk_disk(&job->snapshot, &job->chunk));
+    atomic_store(&job->done, true);
     return NULL;
 }
 
 void world_finish_writeback(World *w) {
     Writeback *job = w->writeback;
     if (!job) return;
-    pthread_join(job->thread, NULL);
+    PROFILE_STAGE(&w->profile, wait, pthread_join(job->thread, NULL));
+    w->profile.background += job->snapshot.profile.background;
     Chunk *c = world_get_chunk(w, job->chunk.cx, job->chunk.cz);
     if (c && job->saved && !memcmp(c->blocks, job->chunk.blocks, sizeof(c->blocks)) &&
         !memcmp(c->meta, job->chunk.meta, sizeof(c->meta)) &&
@@ -277,14 +283,16 @@ static bool belongs_to(const BlockEntity *be, const Chunk *c) {
            cz_div_floor(be->z, CHUNK_D) == c->cz;
 }
 
-static void preflush_chunk(World *w) {
+static void preflush_chunk(World *w, bool edge_only) {
     if (!w->save_dir[0]) return;
     Chunk *candidate = NULL;
     int farthest = 0;
     for (int i = 0; i < WORLD_MAX_CHUNKS; i++) {
         Chunk *c = w->chunks[i];
         if (!c || !c->modified) continue;
-        int distance = abs(c->cx - w->center_cx) + abs(c->cz - w->center_cz);
+        int dx = abs(c->cx - w->center_cx), dz = abs(c->cz - w->center_cz);
+        if (edge_only && dx < w->load_radius && dz < w->load_radius) continue;
+        int distance = dx > dz ? dx : dz;
         if (distance <= farthest) continue;
         /* Live containers stay on the normal synchronous save path. */
         bool occupied = false;
@@ -298,7 +306,9 @@ static void preflush_chunk(World *w) {
     if (!candidate) return;
     Writeback *job = calloc(1, sizeof(*job));
     if (!job) return;
+    atomic_init(&job->done, false);
     job->snapshot.seed = w->seed;
+    job->snapshot.profile.now = w->profile.now;
     memcpy(job->snapshot.save_dir, w->save_dir, sizeof(w->save_dir));
     job->chunk = *candidate;
     job->chunk.render_data = NULL;
@@ -309,7 +319,12 @@ static void preflush_chunk(World *w) {
 
 static bool evict_chunk(World *w, int slot) {
     Chunk *c = w->chunks[slot];
-    if (w->save_dir[0] && world_chunk_needs_save(w, c) && !world_save_chunk_disk(w, c)) return false;
+    if (w->save_dir[0] && world_chunk_needs_save(w, c)) {
+        bool saved;
+        w->profile.writes++;
+        PROFILE_STAGE(&w->profile, write, saved = world_save_chunk_disk(w, c));
+        if (!saved) return false;
+    }
     for (int i = 0; i < MAX_BLOCK_ENTITIES; i++) {
         if (belongs_to(&w->block_entities[i], c)) w->block_entities[i].active = false;
     }
@@ -328,7 +343,8 @@ static void install_chunk(World *w, Chunk *c, bool restored) {
     c->loaded = true;
     w->chunks[chunk_slot(c->cx, c->cz)] = c;
     if (!restored) populate_structure_chests(w, c);
-    lighting_sync_edges(w, c, false);
+    world_snapshot_entities(w, c);
+    PROFILE_STAGE(&w->profile, light, lighting_sync_edges(w, c, false));
     fluids_resume_chunk(w, c, restored);
     mark_neighbors_dirty(w, c->cx, c->cz);
 }
@@ -377,9 +393,9 @@ void world_update_streaming(World *w, float player_x, float player_z, int render
            evictions should never relight or invalidate one another. */
         for (int i = 0; i < removed_count; i++) {
             Chunk *c = removed[i];
-            lighting_sync_edges(w, c, true);
+            PROFILE_STAGE(&w->profile, light, lighting_sync_edges(w, c, true));
             mark_neighbors_dirty(w, c->cx, c->cz);
-            release_chunk(c);
+            PROFILE_STAGE(&w->profile, release, release_chunk(c));
         }
     }
     for (int i = 0; i < count; i++) {
@@ -388,13 +404,26 @@ void world_update_streaming(World *w, float player_x, float player_z, int render
             install_chunk(w, c, false);
         else free(c);
     }
-    if (!changed) return;
+    if (!changed) {
+        /* Drain additional dirty edge chunks between crossings, one at a
+           time. Never wait for a running SD write on a stationary frame. */
+        if (w->save_dir[0] && we->flush_delay < 16 && ++we->flush_delay == 16) {
+            we->flush_delay = 0;
+            if (w->writeback && !atomic_load(&w->writeback->done)) return;
+            bool failed = w->writeback && !w->writeback->saved;
+            world_finish_writeback(w);
+            if (!failed) preflush_chunk(w, true);
+            else we->flush_delay = 16;
+        }
+        return;
+    }
 
     /* Publish only after the main thread has finished probing saves (which own entities). */
     int jobs = 0;
     Chunk *scratch = NULL;
     bool flat = false;
-    bool readable = !w->save_dir[0] || world_resolve_chunk_layout(w, &flat);
+    bool readable;
+    PROFILE_STAGE(&w->profile, read, readable = !w->save_dir[0] || world_resolve_chunk_layout(w, &flat));
     if (!readable) retry = true;
     for (int ring = 0; readable && ring <= r; ring++) {
         for (int dz = -ring; dz <= ring; dz++) {
@@ -408,8 +437,9 @@ void world_update_streaming(World *w, float player_x, float player_z, int render
                     if (!scratch) { retry = true; continue; }
                     scratch->cx = cx;
                     scratch->cz = cz;
-                    WorldChunkLoadResult result = w->save_dir[0] ?
-                        world_read_chunk_layout(w, scratch, flat) : WORLD_CHUNK_MISSING;
+                    WorldChunkLoadResult result = WORLD_CHUNK_MISSING;
+                    if (w->save_dir[0])
+                        PROFILE_STAGE(&w->profile, read, result = world_read_chunk_layout(w, scratch, flat));
                     if (result == WORLD_CHUNK_ERROR) {
                         free(scratch);
                         scratch = NULL;
@@ -418,8 +448,8 @@ void world_update_streaming(World *w, float player_x, float player_z, int render
                     }
                     bool restored = result == WORLD_CHUNK_LOADED;
                     if (restored || immediate) {
-                        if (!restored) worldgen_generate_chunk(w, scratch);
-                        lighting_compute_chunk(w, scratch);
+                        if (!restored) PROFILE_STAGE(&w->profile, generate, worldgen_generate_chunk(w, scratch));
+                        PROFILE_STAGE(&w->profile, light, lighting_compute_chunk(w, scratch));
                         install_chunk(w, scratch, restored);
                         scratch = NULL;
                         continue;
@@ -436,7 +466,8 @@ void world_update_streaming(World *w, float player_x, float player_z, int render
     we->pend_tail = jobs;
     if (jobs) pthread_cond_signal(&we->cond);
     pthread_mutex_unlock(&we->mtx);
-    if (!retry) preflush_chunk(w);
+    we->flush_delay = retry ? 16 : 0;
+    if (!retry) preflush_chunk(w, false);
 }
 
 Chunk *world_get_chunk(World *w, int32_t cx, int32_t cz) {
@@ -588,7 +619,7 @@ void world_set_block(World *w, int32_t x, int32_t y, int32_t z, BlockId id, uint
     mark_section_dirty_and_neighbors(w, c, cx, cz, lx, y, lz);
     const BlockDef *before = block_get_def(old), *after = block_get_def(id);
     if (before->light_opacity != after->light_opacity || before->light_emit != after->light_emit)
-        lighting_update_at(w, x, y, z);
+        PROFILE_STAGE(&w->profile, relight, lighting_update_at(w, x, y, z));
     fluids_schedule_around(w, x, y, z);
 }
 

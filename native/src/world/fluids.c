@@ -99,9 +99,12 @@ static void process_cell(World *w, int32_t x, int32_t y, int32_t z) {
         if (y > 0) {
             BlockId below = world_get_block(w, x, y - 1, z);
             if (is_fluid_replaceable(below) || block_is_fluid(below)) {
+                w->profile.gravity++;
                 uint8_t meta = world_get_meta(w, x, y, z);
-                world_set_block(w, x, y, z, BLOCK_AIR, 0);
+                /* Keep the column sealed during the move. Removing the old
+                   block first floods the entire cavity with transient sky. */
                 world_set_block(w, x, y - 1, z, id, meta);
+                world_set_block(w, x, y, z, BLOCK_AIR, 0);
             }
         }
         return;
@@ -109,6 +112,7 @@ static void process_cell(World *w, int32_t x, int32_t y, int32_t z) {
 
     /* 2. Fluids (Water, Lava) */
     if (id != BLOCK_WATER && id != BLOCK_LAVA) return;
+    w->profile.liquids++;
 
     uint8_t meta = world_get_meta(w, x, y, z);
     int max_dist = (id == BLOCK_WATER) ? 7 : 3;

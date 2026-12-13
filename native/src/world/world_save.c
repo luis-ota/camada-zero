@@ -157,12 +157,24 @@ static bool belongs_to(const BlockEntity *be, const Chunk *c) {
            cz_div_floor(be->z, CHUNK_D) == c->cz;
 }
 
+/* Generated loot is deterministic. Keep the initial or last persisted
+   contents to detect direct inventory edits without rewriting every village. */
+void world_snapshot_entities(World *w, const Chunk *c) {
+    for (int i = 0; i < MAX_BLOCK_ENTITIES; i++) {
+        const BlockEntity *be = &w->block_entities[i];
+        if (belongs_to(be, c)) w->clean_entities[i] = *be;
+        else if (belongs_to(&w->clean_entities[i], c)) w->clean_entities[i].active = false;
+    }
+}
+
 bool world_chunk_needs_save(const World *w, const Chunk *c) {
     if (!w || !c) return false;
     if (c->modified) return true;
     /* Inventory and furnace changes can bypass world_set_block. */
-    for (int i = 0; i < MAX_BLOCK_ENTITIES; i++)
-        if (belongs_to(&w->block_entities[i], c)) return true;
+    for (int i = 0; i < MAX_BLOCK_ENTITIES; i++) {
+        const BlockEntity *be = &w->block_entities[i], *clean = &w->clean_entities[i];
+        if ((belongs_to(be, c) || belongs_to(clean, c)) && memcmp(be, clean, sizeof(*be))) return true;
+    }
     return false;
 }
 
@@ -233,6 +245,7 @@ bool world_save_chunk_disk(World *w, Chunk *c) {
         !stage_chunk(w, c, flat, &file) || !publish(&file))
         return false;
     c->modified = false;
+    world_snapshot_entities(w, c);
     return true;
 }
 
@@ -395,7 +408,10 @@ bool world_save_all(World *w, const void *player_state, size_t player_state_size
         return false;
     }
     if (!publish(&meta)) return false;
-    for (int i = 0; i < count; i++) pending[i]->modified = false;
+    for (int i = 0; i < count; i++) {
+        pending[i]->modified = false;
+        world_snapshot_entities(w, pending[i]);
+    }
     return true;
 }
 

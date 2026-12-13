@@ -239,6 +239,16 @@ static void prop_save_load_roundtrip(void) {
         world_update_streaming(w2, 8.5f, 8.5f, 1);
         Chunk *c2 = world_get_chunk(w2, 0, 0);
         PROP_ASSERT(c2 != NULL, "Chunk (0,0) loaded from disk");
+        BlockEntity *loaded = world_get_block_entity(w2, 4, 60, 4);
+        PROP_ASSERT(loaded && loaded->data.chest.slots[0].count == 5 && !world_chunk_needs_save(w2, c2),
+                    "Loaded container is clean until changed");
+        loaded->data.chest.slots[0].count = 2;
+        PROP_ASSERT(world_chunk_needs_save(w2, c2), "Direct chest edits invalidate the snapshot");
+        world_update_streaming(w2, 56, 8, 1);
+        world_update_streaming(w2, 8, 8, 1);
+        loaded = world_get_block_entity(w2, 4, 60, 4);
+        PROP_ASSERT(loaded && loaded->data.chest.slots[0].count == 2,
+                    "Eviction preserves edits to previously saved containers");
         for (int k = 0; k < 16; k++) {
             PROP_ASSERT(world_get_block(w2, ex[k], ey[k], ez[k]) == eb[k], "Loaded block matches edited block");
         }
@@ -1110,6 +1120,28 @@ static void prop_session_resume(void) {
     PROP_ASSERT(system(cmd) == 0, "Clean up disposable world");
 }
 
+static void prop_falling_roof(void) {
+    World *w = world_create(441, NULL);
+    world_update_streaming(w, 8, 8, 1);
+    w->fluid_head = w->fluid_tail = 0;
+    for (int z = 4; z < 12; z++)
+        for (int x = 4; x < 12; x++)
+            world_set_block(w, x, 115, z, x & 1 ? BLOCK_SAND : BLOCK_GRAVEL, 0);
+    fluids_tick(w);
+    for (int z = 4; z < 12; z++) {
+        for (int x = 4; x < 12; x++) {
+            PROP_ASSERT(world_get_block(w, x, 115, z) == BLOCK_AIR &&
+                        world_get_block(w, x, 114, z) == (x & 1 ? BLOCK_SAND : BLOCK_GRAVEL),
+                        "A falling roof moves by exactly one block per tick");
+            PROP_ASSERT(light_get_sky(world_get_light(w, x, 115, z)) == 15 &&
+                        light_get_sky(world_get_light(w, x, 114, z)) == 0 &&
+                        light_get_sky(world_get_light(w, x, 113, z)) < 15,
+                        "Sky reaches vacated cells but never leaks through a falling roof");
+        }
+    }
+    world_destroy(w);
+}
+
 static void prop_container_limits(void) {
     Inventory inv = {0};
     for (int i = 0; i < INV_TOTAL_SLOTS; i++) inv.slots[i] = (ItemStack){ITEM_APPLE,64,0};
@@ -1197,7 +1229,9 @@ int main(void) {
     printf("PASS prop_session_resume\n");
     prop_container_limits();
     printf("PASS prop_container_limits\n");
+    prop_falling_roof();
+    printf("PASS prop_falling_roof\n");
     double elapsed = platform_get_time_sec() - t0;
-    printf("ALL 20 PROPERTY SUITES PASSED (%d assertions) in %.3fs\n", g_checks, elapsed);
+    printf("ALL 21 PROPERTY SUITES PASSED (%d assertions) in %.3fs\n", g_checks, elapsed);
     return 0;
 }

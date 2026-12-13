@@ -112,6 +112,7 @@ int main(int argc, char **argv) {
     const bool demo = gs->autodemo_active;
 
     double last_time = platform_time_sec();
+    const double started = last_time;
     float fluid_accum = 0.0f;
 
     while (gs->running) {
@@ -161,6 +162,10 @@ int main(int argc, char **argv) {
         if (!gs->world) fluid_accum = 0;
         if (gs->world && gs->ui.screen == SCREEN_FURNACE) furnaces_update(gs, dt);
 
+        bool trace = gs->storage_benchmark && gs->world;
+        double begin = trace ? platform_time_sec() : 0, streamed = begin;
+        bool crossing = false;
+        if (trace) gs->world->profile = (StreamProfile){.now = platform_time_sec};
         /* Active simulation when playing */
         if (gs->world && before == SCREEN_PLAYING && gs->ui.screen == SCREEN_PLAYING) {
             /* Day/night cycle: 10 minutes per full day (600 seconds) */
@@ -171,7 +176,12 @@ int main(int argc, char **argv) {
             }
             gs->world->tick_count++;
 
+            int cx = gs->world->center_cx, cz = gs->world->center_cz;
             world_update_streaming(gs->world, gs->player.x, gs->player.z, gs->settings.render_distance);
+            if (trace) {
+                streamed = platform_time_sec();
+                crossing = cx != gs->world->center_cx || cz != gs->world->center_cz;
+            }
             player_update(gs, dt);
             if (!gs->player.dead) gameplay_update_interaction(gs, dt);
             dropped_items_update(gs, dt);
@@ -184,7 +194,7 @@ int main(int argc, char **argv) {
             fluid_accum += dt;
             if (fluid_accum >= 0.2f) {
                 fluid_accum -= 0.2f;
-                fluids_tick(gs->world);
+                PROFILE_STAGE(&gs->world->profile, fluids, fluids_tick(gs->world));
             }
 
             /* Autosave every 60 seconds */
@@ -195,6 +205,7 @@ int main(int argc, char **argv) {
             }
         }
 
+        double render = trace ? platform_time_sec() : 0;
         /* Render */
         renderer_begin_frame(gs->renderer, gs);
         if (gs->world && gs->ui.screen != SCREEN_TITLE && gs->ui.screen != SCREEN_NEW_WORLD) {
@@ -208,7 +219,18 @@ int main(int argc, char **argv) {
         renderer_end_2d(gs->renderer);
         renderer_end_frame(gs->renderer);
 
+        double swap = trace ? platform_time_sec() : 0;
         platform_swap_buffers();
+        if (trace) {
+            double end = platform_time_sec();
+            StreamProfile p = gs->world->profile;
+            if (crossing || end - now > 1./30 || p.background > .033 || p.gravity >= 32)
+                fprintf(stderr, "TRACE t=%.2f cross=%d ms=%.2f setup=%.2f stream=%.2f read=%.2f write=%.2f n=%u wait=%.2f bg=%.2f light=%.2f gen=%.2f free=%.2f sim=%.2f draw=%.2f mesh=%.2f swap=%.2f fluids=%.2f relight=%.2f falling=%u liquids=%u\n",
+                        now-started, crossing, (end-now)*1000, (begin-now)*1000, (streamed-begin)*1000,
+                        p.read*1000, p.write*1000, p.writes, p.wait*1000, p.background*1000, p.light*1000,
+                        p.generate*1000, p.release*1000, (render-streamed)*1000, (swap-render)*1000,
+                        p.mesh*1000, (end-swap)*1000, p.fluids*1000, p.relight*1000, p.gravity, p.liquids);
+        }
     }
 
     /* Clean shutdown */
